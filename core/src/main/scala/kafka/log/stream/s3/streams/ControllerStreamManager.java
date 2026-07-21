@@ -345,24 +345,52 @@ public class ControllerStreamManager implements StreamManager {
 
     @Override
     public CompletableFuture<Void> closeStream(long streamId, long epoch) {
-        return closeStream(streamId, epoch, nodeId, nodeEpoch);
+        return closeStream(streamId, epoch, -1L);
+    }
+
+    /**
+     * Closes a stream with an optional fast-close boundary when the finalized version supports it.
+     */
+    @Override
+    public CompletableFuture<Void> closeStream(long streamId, long epoch, long endOffset) {
+        return closeStream(streamId, epoch, nodeId, nodeEpoch, endOffset);
     }
 
     public CompletableFuture<Void> closeStream(long streamId, long epoch, int nodeId, long nodeEpoch) {
+        return closeStream(streamId, epoch, nodeId, nodeEpoch, -1L);
+    }
+
+    /**
+     * Closes a stream for the supplied node identity and optional fast-close boundary.
+     */
+    public CompletableFuture<Void> closeStream(long streamId, long epoch, int nodeId, long nodeEpoch,
+        long endOffset) {
         try {
             CompletableFuture<Void> cf = new CompletableFuture<>();
             this.streamCloseHook.beforeStreamClose(streamId)
-                .whenComplete((nil, ex) -> FutureUtil.propagate(closeStream0(streamId, epoch, nodeId, nodeEpoch), cf));
+                .whenComplete((nil, ex) -> FutureUtil.propagate(
+                    closeStream0(streamId, epoch, nodeId, nodeEpoch, endOffset), cf));
             return cf;
         } catch (Throwable ex) {
-            return closeStream0(streamId, epoch, nodeId, nodeEpoch);
+            return closeStream0(streamId, epoch, nodeId, nodeEpoch, endOffset);
         }
     }
 
     public CompletableFuture<Void> closeStream0(long streamId, long epoch, int nodeId, long nodeEpoch) {
+        return closeStream0(streamId, epoch, nodeId, nodeEpoch, -1L);
+    }
+
+    /**
+     * Sends the close request without invoking the stream-close hook.
+     */
+    public CompletableFuture<Void> closeStream0(long streamId, long epoch, int nodeId, long nodeEpoch,
+        long endOffset) {
         CloseStreamRequest request = new CloseStreamRequest()
             .setStreamId(streamId)
             .setStreamEpoch(epoch);
+        if (endOffset >= 0 && version.get().isFastPartitionReassignmentSupported()) {
+            request.setEndOffset(endOffset);
+        }
         WrapRequest req = new BatchRequest() {
             @Override
             public Builder addSubRequest(Builder builder) {

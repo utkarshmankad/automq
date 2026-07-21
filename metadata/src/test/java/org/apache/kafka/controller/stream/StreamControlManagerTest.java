@@ -353,6 +353,41 @@ public class StreamControlManagerTest {
         assertEquals(BROKER1, range.nodeId());
     }
 
+    /**
+     * Given a V5 cluster, a fast close is rejected while a legacy close retains the existing record contract.
+     */
+    @Test
+    public void testV5RejectsFastCloseAndAcceptsLegacyClose() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V5);
+        createAndOpenStream0();
+
+        ControllerResult<CloseStreamResponse> fastClose = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(10L));
+        assertEquals(Errors.UNSUPPORTED_VERSION.code(), fastClose.response().errorCode());
+        assertEquals(0, fastClose.records().size());
+
+        ControllerResult<CloseStreamResponse> legacyClose = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0));
+        assertEquals(Errors.NONE.code(), legacyClose.response().errorCode());
+        assertEquals(1, legacyClose.records().size());
+        assertInstanceOf(S3StreamRecord.class, legacyClose.records().get(0).message());
+    }
+
+    /**
+     * Given a finalized V6 cluster, a non-negative close end offset is accepted.
+     */
+    @Test
+    public void testV6AcceptsFastClose() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        createAndOpenStream0();
+
+        ControllerResult<CloseStreamResponse> result = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(10L));
+
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        assertEquals(1, result.records().size());
+    }
+
     @Test
     public void testCommitStreamSetObjectBasic() {
         Mockito.when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt())).then(ink -> {
@@ -1568,6 +1603,16 @@ public class StreamControlManagerTest {
         assertEquals(S3StreamConstant.INIT_EPOCH, metadata.currentEpoch());
         assertEquals(S3StreamConstant.INIT_RANGE_INDEX, metadata.currentRangeIndex());
         assertEquals(S3StreamConstant.INIT_START_OFFSET, metadata.startOffset());
+    }
+
+    private void createAndOpenStream0() {
+        registerAlwaysSuccessEpoch(BROKER0);
+        ControllerResult<CreateStreamResponse> createResult = manager.createStream(BROKER0, BROKER_EPOCH0,
+            new CreateStreamRequest().setNodeId(BROKER0));
+        replay(manager, createResult.records());
+        ControllerResult<OpenStreamResponse> openResult = manager.openStream(BROKER0, BROKER_EPOCH0,
+            new OpenStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0));
+        replay(manager, openResult.records());
     }
 
     private void verifyFirstTimeOpenStreamResult(ControllerResult<OpenStreamResponse> result,

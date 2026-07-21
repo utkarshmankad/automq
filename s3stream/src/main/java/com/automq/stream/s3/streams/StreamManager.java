@@ -94,7 +94,18 @@ public interface StreamManager {
      * @param streamId stream id.
      * @param epoch    stream epoch.
      */
-    CompletableFuture<Void> closeStream(long streamId, long epoch);
+    default CompletableFuture<Void> closeStream(long streamId, long epoch) {
+        return closeStream(streamId, epoch, -1L);
+    }
+
+    /**
+     * Close a stream at an optional exclusive end offset. A negative end offset requests legacy close semantics.
+     *
+     * @param streamId  stream id.
+     * @param epoch     stream epoch.
+     * @param endOffset exclusive stream end offset, or a negative value for legacy close.
+     */
+    CompletableFuture<Void> closeStream(long streamId, long epoch, long endOffset);
 
     /**
      * Delete stream.

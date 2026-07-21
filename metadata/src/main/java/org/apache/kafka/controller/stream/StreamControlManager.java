@@ -449,6 +449,12 @@ public class StreamControlManager {
         long streamId = request.streamId();
         long epoch = request.streamEpoch();
 
+        if (request.endOffset() >= 0
+            && !featureControlManager.autoMQVersion().isFastPartitionReassignmentSupported()) {
+            resp.setErrorCode(Errors.UNSUPPORTED_VERSION.code());
+            return ControllerResult.of(Collections.emptyList(), resp);
+        }
+
         // verify node epoch
         Errors nodeEpochCheckResult = nodeEpochCheck(nodeId, nodeEpoch, false);
         if (nodeEpochCheckResult != Errors.NONE) {
