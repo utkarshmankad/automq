@@ -535,23 +535,18 @@ public class StreamControlManager {
         for (Map.Entry<Integer, RangeMetadata> entry : streamMetadata.ranges().entrySet()) {
             Integer rangeIndex = entry.getKey();
             RangeMetadata range = entry.getValue();
-            if (newStartOffset <= range.startOffset()) {
-                continue;
-            }
             if (rangeIndex == streamMetadata.currentRangeIndex()) {
-                // current range, update start offset
-                // if current range is [50, 100)
-                // 1. try to trim to 60, then the current range will be [60, 100)
-                // 2. try to trim to 100, then the current range will be [100, 100)
-                // 3. try to trim to 110, then current range will be [100, 100)
-                long newRangeStartOffset = Math.min(newStartOffset, streamMetadata.endOffset());
+                long newEndOffset = Math.max(newStartOffset, streamMetadata.endOffset());
                 records.add(new ApiMessageAndVersion(new RangeRecord()
                     .setStreamId(streamId)
                     .setRangeIndex(rangeIndex)
                     .setNodeId(range.nodeId())
                     .setEpoch(range.epoch())
-                    .setStartOffset(newRangeStartOffset)
-                    .setEndOffset(streamMetadata.endOffset()), (short) 0));
+                    .setStartOffset(newStartOffset)
+                    .setEndOffset(newEndOffset), (short) 0));
+                continue;
+            }
+            if (newStartOffset <= range.startOffset()) {
                 continue;
             }
             if (newStartOffset >= range.endOffset()) {
@@ -1258,9 +1253,14 @@ public class StreamControlManager {
                     range.streamId(), rangeMetadata.nodeId(), nodeId);
                 return Errors.STREAM_INNER_ERROR;
             }
+            long streamStartOffset = streamMetadata.startOffset();
             long streamEndOffset = streamMetadata.endOffset();
-            if (!(streamEndOffset == range.startOffset() || range.startOffset() <= streamMetadata.startOffset())) {
-                // Fix https://github.com/AutoMQ/automq/issues/1222#issuecomment-2132812938
+            boolean fullyTrimmed = range.endOffset() <= streamStartOffset;
+            boolean continuous = range.startOffset() == streamEndOffset;
+            boolean firstCommitCrossesTrimOffset = streamEndOffset == streamStartOffset
+                && range.startOffset() < streamStartOffset
+                && range.endOffset() > streamStartOffset;
+            if (!(fullyTrimmed || continuous || firstCommitCrossesTrimOffset)) {
                 log.warn("[streamAdvanceCheck]: streamId={}'s end offset {} is not equal to request start offset {}, stream's startOffset={}",
                     range.streamId(), streamEndOffset, range.startOffset(), streamMetadata.startOffset());
                 return Errors.OFFSET_NOT_MATCHED;
@@ -1350,6 +1350,7 @@ public class StreamControlManager {
             StreamRuntimeMetadata streamMetadata = this.streamsMetadata.get(streamId);
             StreamState newState = StreamState.fromByte(record.streamState());
             streamMetadata.startOffset(record.startOffset());
+            streamMetadata.endOffset(record.startOffset());
             streamMetadata.currentEpoch(record.epoch());
             streamMetadata.currentRangeIndex(record.rangeIndex());
             streamMetadata.currentState(newState);
@@ -1395,6 +1396,7 @@ public class StreamControlManager {
         RangeMetadata rangeMetadata = RangeMetadata.of(record);
 
         streamMetadata.ranges().put(record.rangeIndex(), rangeMetadata);
+        streamMetadata.endOffset(record.endOffset());
 
         // When load from image the ranges are not orderly replayed.
         boolean islastRange = rangeMetadata.rangeIndex() == streamMetadata.currentRangeIndex();

@@ -676,6 +676,7 @@ public class StreamControlManagerTest {
         ControllerResult<TrimStreamResponse> trimRst = manager.trimStream(BROKER0, EPOCH0, new TrimStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setNewStartOffset(100L));
         replay(manager, trimRst.records());
         assertEquals(100L, manager.streamsMetadata().get(STREAM0).startOffset());
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
 
         ControllerResult<CommitStreamSetObjectResponseData> commitRst = manager.commitStreamSetObject(new CommitStreamSetObjectRequestData().setNodeId(BROKER0).setNodeEpoch(EPOCH0).setObjectStreamRanges(
             List.of(
@@ -683,8 +684,85 @@ public class StreamControlManagerTest {
             )
         ));
         replay(manager, commitRst.records());
-        assertEquals(10L, manager.streamsMetadata().get(STREAM0).endOffset());
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
         assertEquals((short) 0, commitRst.response().errorCode());
+    }
+
+    /**
+     * Given a trim beyond committed data, verify fully trimmed, first trim-cross, continuous,
+     * repeated-overlap, and gap commits follow the logical-end contract.
+     */
+    @Test
+    public void testCurrentOwnerCommitClassificationAfterTrim() {
+        Mockito.when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt())).then(args -> {
+            long objectId = args.getArgument(0);
+            return ControllerResult.of(List.of(new ApiMessageAndVersion(
+                new S3ObjectRecord().setObjectId(objectId).setObjectState(S3ObjectState.COMMITTED.toByte()),
+                (short) 0)), true);
+        });
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+
+        ControllerResult<TrimStreamResponse> trimResult = manager.trimStream(BROKER0, BROKER_EPOCH0,
+            new TrimStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setNewStartOffset(100L));
+        replay(manager, trimResult.records());
+
+        ControllerResult<CommitStreamSetObjectResponseData> fullyTrimmed = commitRange(1L, 0L, 90L);
+        assertEquals(Errors.NONE.code(), fullyTrimmed.response().errorCode());
+        replay(manager, fullyTrimmed.records());
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
+
+        ControllerResult<CommitStreamSetObjectResponseData> trimCross = commitRange(2L, 90L, 110L);
+        assertEquals(Errors.NONE.code(), trimCross.response().errorCode());
+        replay(manager, trimCross.records());
+        assertEquals(110L, manager.streamsMetadata().get(STREAM0).endOffset());
+
+        ControllerResult<CommitStreamSetObjectResponseData> repeatedOverlap = commitRange(3L, 95L, 120L);
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), repeatedOverlap.response().errorCode());
+        assertTrue(repeatedOverlap.records().isEmpty());
+
+        ControllerResult<CommitStreamSetObjectResponseData> gap = commitRange(4L, 120L, 130L);
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), gap.response().errorCode());
+        assertTrue(gap.records().isEmpty());
+
+        ControllerResult<CommitStreamSetObjectResponseData> continuous = commitRange(5L, 110L, 120L);
+        assertEquals(Errors.NONE.code(), continuous.response().errorCode());
+        replay(manager, continuous.records());
+        assertEquals(120L, manager.streamsMetadata().get(STREAM0).endOffset());
+    }
+
+    /**
+     * Given out-of-order stream and range records, verify runtime logical end only advances.
+     */
+    @Test
+    public void testLogicalEndReplayIsMonotonic() {
+        manager.replay(new S3StreamRecord().setStreamId(STREAM0).setRangeIndex(0).setStartOffset(100L));
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
+
+        manager.replay(new RangeRecord().setStreamId(STREAM0).setRangeIndex(0)
+            .setStartOffset(100L).setEndOffset(150L).setNodeId(BROKER0));
+        assertEquals(150L, manager.streamsMetadata().get(STREAM0).endOffset());
+
+        manager.replay(new S3StreamRecord().setStreamId(STREAM0).setRangeIndex(0).setStartOffset(80L));
+        manager.replay(new RangeRecord().setStreamId(STREAM0).setRangeIndex(0)
+            .setStartOffset(80L).setEndOffset(120L).setNodeId(BROKER0));
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).startOffset());
+        assertEquals(150L, manager.streamsMetadata().get(STREAM0).endOffset());
+    }
+
+    private ControllerResult<CommitStreamSetObjectResponseData> commitRange(long objectId, long startOffset,
+        long endOffset) {
+        return manager.commitStreamSetObject(new CommitStreamSetObjectRequestData()
+            .setNodeId(BROKER0)
+            .setNodeEpoch(BROKER_EPOCH0)
+            .setObjectId(objectId)
+            .setObjectSize(999L)
+            .setOrderId(objectId)
+            .setObjectStreamRanges(List.of(new ObjectStreamRange()
+                .setStreamId(STREAM0)
+                .setStreamEpoch(EPOCH0)
+                .setStartOffset(startOffset)
+                .setEndOffset(endOffset))));
     }
 
     private long createStream() {
@@ -1163,11 +1241,12 @@ public class StreamControlManagerTest {
         // 4. verify
         streamMetadata = manager.streamsMetadata().get(STREAM0);
         assertEquals(100, streamMetadata.startOffset());
+        assertEquals(100, streamMetadata.endOffset());
         assertEquals(1, streamMetadata.ranges().size());
         rangeMetadata = streamMetadata.currentRangeMetadata();
         assertEquals(1, rangeMetadata.rangeIndex());
-        assertEquals(70, rangeMetadata.startOffset());
-        assertEquals(70, rangeMetadata.endOffset());
+        assertEquals(100, rangeMetadata.startOffset());
+        assertEquals(100, rangeMetadata.endOffset());
         assertEquals(1, streamMetadata.streamObjects().size());
 
         // 5. commit stream set object with stream0-[70, 100)
@@ -1190,7 +1269,7 @@ public class StreamControlManagerTest {
         assertEquals(1, streamMetadata.ranges().size());
         rangeMetadata = streamMetadata.currentRangeMetadata();
         assertEquals(1, rangeMetadata.rangeIndex());
-        assertEquals(70, rangeMetadata.startOffset());
+        assertEquals(100, rangeMetadata.startOffset());
         assertEquals(100, streamMetadata.endOffset());
     }
 

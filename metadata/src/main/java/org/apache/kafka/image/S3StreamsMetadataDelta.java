@@ -77,6 +77,7 @@ public final class S3StreamsMetadataDelta {
 
     public void replay(S3StreamRecord record) {
         getOrCreateStreamMetadataDelta(record.streamId()).replay(record);
+        updateStreamEndOffset(record.streamId(), record.startOffset());
         deletedStreams.remove(record.streamId());
     }
 
@@ -100,6 +101,7 @@ public final class S3StreamsMetadataDelta {
 
     public void replay(RangeRecord record) {
         getOrCreateStreamMetadataDelta(record.streamId()).replay(record);
+        updateStreamEndOffset(record.streamId(), record.endOffset());
     }
 
     public void replay(RemoveRangeRecord record) {

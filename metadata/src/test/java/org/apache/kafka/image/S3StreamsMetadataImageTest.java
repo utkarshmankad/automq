@@ -19,6 +19,7 @@ package org.apache.kafka.image;
 
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.metadata.AssignedStreamIdRecord;
+import org.apache.kafka.common.metadata.RangeRecord;
 import org.apache.kafka.common.metadata.RemoveS3StreamRecord;
 import org.apache.kafka.common.metadata.S3StreamEndOffsetsRecord;
 import org.apache.kafka.common.metadata.S3StreamRecord;
@@ -173,6 +174,34 @@ public class S3StreamsMetadataImageTest {
         image = delta.apply();
 
         Assertions.assertEquals(300L, image.streamEndOffsets().get(233L));
+    }
+
+    /**
+     * Given trim and range records in arbitrary order, verify image replay and snapshot preserve
+     * the greatest logical end.
+     */
+    @Test
+    public void testLogicalEndReplayAndSnapshotAreMonotonic() {
+        S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
+        delta.replay(new S3StreamRecord().setStreamId(STREAM0).setRangeIndex(0).setStartOffset(100L));
+        delta.replay(new RangeRecord().setStreamId(STREAM0).setRangeIndex(0)
+            .setStartOffset(100L).setEndOffset(150L).setNodeId(BROKER0));
+        S3StreamsMetadataImage image = delta.apply();
+        assertEquals(150L, image.streamEndOffsets().get(STREAM0));
+
+        delta = new S3StreamsMetadataDelta(image);
+        delta.replay(new S3StreamRecord().setStreamId(STREAM0).setRangeIndex(0).setStartOffset(80L));
+        delta.replay(new RangeRecord().setStreamId(STREAM0).setRangeIndex(0)
+            .setStartOffset(80L).setEndOffset(120L).setNodeId(BROKER0));
+        image = delta.apply();
+        assertEquals(100L, image.getStreamMetadata(STREAM0).getStartOffset());
+        assertEquals(150L, image.streamEndOffsets().get(STREAM0));
+
+        RecordListWriter writer = new RecordListWriter();
+        image.write(writer, new ImageWriterOptions.Builder().build());
+        delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
+        RecordTestUtils.replayAll(delta, writer.records());
+        assertEquals(150L, delta.apply().streamEndOffsets().get(STREAM0));
     }
 
     private void testToImageAndBack(S3StreamsMetadataImage image) {
