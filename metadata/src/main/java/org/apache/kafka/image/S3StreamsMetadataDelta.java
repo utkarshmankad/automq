@@ -20,6 +20,7 @@ package org.apache.kafka.image;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.metadata.AssignedStreamIdRecord;
 import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
+import org.apache.kafka.common.metadata.NodeWALUncommittedOffsetsRecord;
 import org.apache.kafka.common.metadata.RangeRecord;
 import org.apache.kafka.common.metadata.RemoveNodeWALMetadataRecord;
 import org.apache.kafka.common.metadata.RemoveRangeRecord;
@@ -89,6 +90,14 @@ public final class S3StreamsMetadataDelta {
     }
 
     public void replay(NodeWALMetadataRecord record) {
+        getOrCreateNodeStreamMetadataDelta(record.nodeId()).replay(record);
+        deletedNodes.remove(record.nodeId());
+    }
+
+    /**
+     * Replay a chunk of node WAL responsibility entry upserts and tombstones.
+     */
+    public void replay(NodeWALUncommittedOffsetsRecord record) {
         getOrCreateNodeStreamMetadataDelta(record.nodeId()).replay(record);
         deletedNodes.remove(record.nodeId());
     }

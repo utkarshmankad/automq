@@ -44,6 +44,7 @@ import org.apache.kafka.common.message.TrimStreamsResponseData.TrimStreamRespons
 import org.apache.kafka.common.metadata.AssignedStreamIdRecord;
 import org.apache.kafka.common.metadata.MetadataRecordType;
 import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
+import org.apache.kafka.common.metadata.NodeWALUncommittedOffsetsRecord;
 import org.apache.kafka.common.metadata.RangeRecord;
 import org.apache.kafka.common.metadata.RemoveNodeWALMetadataRecord;
 import org.apache.kafka.common.metadata.RemoveRangeRecord;
@@ -64,7 +65,10 @@ import org.apache.kafka.controller.FeatureControlManager;
 import org.apache.kafka.controller.QuorumController;
 import org.apache.kafka.controller.ReplicationControlManager;
 import org.apache.kafka.metadata.stream.RangeMetadata;
+import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
 import org.apache.kafka.metadata.stream.S3ObjectState;
+import org.apache.kafka.metadata.stream.S3StreamEndOffsetsCodec;
+import org.apache.kafka.metadata.stream.StreamEndOffset;
 import org.apache.kafka.metadata.stream.StreamTags;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
 import org.apache.kafka.server.common.automq.AutoMQVersion;
@@ -385,7 +389,75 @@ public class StreamControlManagerTest {
             new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(10L));
 
         assertEquals(Errors.NONE.code(), result.response().errorCode());
-        assertEquals(1, result.records().size());
+        assertEquals(3, result.records().size());
+    }
+
+    /**
+     * Given a V6 stream with a logical end, verify fast close rejects regression, avoids an empty
+     * responsibility entry at the boundary, and atomically records a later handoff boundary.
+     */
+    @Test
+    public void testV6FastCloseRecordsNodeWALResponsibility() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        createAndOpenStream0();
+        manager.replay(new S3StreamEndOffsetsRecord().setEndOffsets(
+            S3StreamEndOffsetsCodec.encode(List.of(new StreamEndOffset(STREAM0, 10L)))));
+
+        ControllerResult<CloseStreamResponse> belowEnd = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(9L));
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), belowEnd.response().errorCode());
+        assertEquals(0, belowEnd.records().size());
+
+        ControllerResult<CloseStreamResponse> atEnd = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(10L));
+        assertEquals(Errors.NONE.code(), atEnd.response().errorCode());
+        assertEquals(2, atEnd.records().size());
+        assertInstanceOf(S3StreamRecord.class, atEnd.records().get(0).message());
+        assertInstanceOf(RangeRecord.class, atEnd.records().get(1).message());
+
+        ControllerResult<CloseStreamResponse> afterEnd = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(20L));
+        assertEquals(Errors.NONE.code(), afterEnd.response().errorCode());
+        assertEquals(3, afterEnd.records().size());
+        assertInstanceOf(S3StreamRecord.class, afterEnd.records().get(0).message());
+        assertInstanceOf(RangeRecord.class, afterEnd.records().get(1).message());
+        NodeWALUncommittedOffsetsRecord entryRecord = assertInstanceOf(
+            NodeWALUncommittedOffsetsRecord.class, afterEnd.records().get(2).message());
+        assertEquals(BROKER0, entryRecord.nodeId());
+        assertEquals(List.of(new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+            .setStreamId(STREAM0).setStartOffset(10L).setEndOffset(20L)), entryRecord.entries());
+
+        replay(manager, afterEnd.records());
+        assertEquals(20L, manager.streamsMetadata().get(STREAM0).endOffset());
+        assertEquals(20L, manager.streamsMetadata().get(STREAM0).currentRangeMetadata().endOffset());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 10L, 20L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+    }
+
+    /**
+     * Given a fast close exactly at logical end, verify replay seals the range and closes without
+     * recording historical WAL responsibility.
+     */
+    @Test
+    public void testV6FastCloseAtLogicalEndSealsRangeWithoutEntry() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        createAndOpenStream0();
+        manager.replay(new S3StreamEndOffsetsRecord().setEndOffsets(
+            S3StreamEndOffsetsCodec.encode(List.of(new StreamEndOffset(STREAM0, 10L)))));
+
+        ControllerResult<CloseStreamResponse> result = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(10L));
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        assertEquals(2, result.records().size());
+        assertTrue(result.records().stream()
+            .noneMatch(record -> record.message() instanceof NodeWALUncommittedOffsetsRecord));
+
+        replay(manager, result.records());
+        StreamRuntimeMetadata stream = manager.streamsMetadata().get(STREAM0);
+        assertEquals(StreamState.CLOSED, stream.currentState());
+        assertEquals(10L, stream.endOffset());
+        assertEquals(10L, stream.currentRangeMetadata().endOffset());
+        assertTrue(manager.nodesMetadata().get(BROKER0).uncommittedOffsets().isEmpty());
     }
 
     @Test
@@ -1591,6 +1663,9 @@ public class StreamControlManagerTest {
                     break;
                 case S3_STREAM_END_OFFSETS_RECORD:
                     manager.replay((S3StreamEndOffsetsRecord) message);
+                    break;
+                case NODE_WALUNCOMMITTED_OFFSETS_RECORD:
+                    manager.replay((NodeWALUncommittedOffsetsRecord) message);
                     break;
                 default:
                     throw new IllegalStateException("Unknown metadata record type " + type);

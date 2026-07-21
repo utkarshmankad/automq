@@ -19,6 +19,8 @@ package org.apache.kafka.image;
 
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.metadata.AssignedStreamIdRecord;
+import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
+import org.apache.kafka.common.metadata.NodeWALUncommittedOffsetsRecord;
 import org.apache.kafka.common.metadata.RangeRecord;
 import org.apache.kafka.common.metadata.RemoveS3StreamRecord;
 import org.apache.kafka.common.metadata.S3StreamEndOffsetsRecord;
@@ -29,6 +31,7 @@ import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.image.writer.RecordListWriter;
 import org.apache.kafka.metadata.RecordTestUtils;
 import org.apache.kafka.metadata.stream.InRangeObjects;
+import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
 import org.apache.kafka.metadata.stream.RangeMetadata;
 import org.apache.kafka.metadata.stream.S3StreamEndOffsetsCodec;
 import org.apache.kafka.metadata.stream.S3StreamObject;
@@ -202,6 +205,112 @@ public class S3StreamsMetadataImageTest {
         delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
         RecordTestUtils.replayAll(delta, writer.records());
         assertEquals(150L, delta.apply().streamEndOffsets().get(STREAM0));
+    }
+
+    /**
+     * Given node WAL responsibility deltas, verify replay upserts and tombstones entries.
+     */
+    @Test
+    public void testNodeWALUncommittedOffsetReplay() {
+        S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
+        delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER0));
+        delta.replay(uncommittedRecord(BROKER0, STREAM0, 10L, 20L));
+        S3StreamsMetadataImage image = delta.apply();
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 10L, 20L),
+            image.getNodeMetadata(BROKER0).uncommittedOffsets().get(STREAM0));
+
+        delta = new S3StreamsMetadataDelta(image);
+        delta.replay(uncommittedRecord(BROKER0, STREAM0, 15L, 20L));
+        image = delta.apply();
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 15L, 20L),
+            image.getNodeMetadata(BROKER0).uncommittedOffsets().get(STREAM0));
+
+        delta = new S3StreamsMetadataDelta(image);
+        delta.replay(uncommittedRecord(BROKER0, STREAM0, 20L, 20L));
+        assertTrue(delta.apply().getNodeMetadata(BROKER0).uncommittedOffsets().isEmpty());
+    }
+
+    /**
+     * Given active, trimmed, and inactive entries, verify snapshot output canonicalizes active
+     * starts, omits inactive entries, and splits records at 10,000 entries.
+     */
+    @Test
+    public void testNodeWALUncommittedOffsetSnapshotCanonicalizationAndChunking() {
+        S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
+        delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER0));
+        for (long streamId = 0; streamId < 10_002; streamId++) {
+            long startOffset = streamId == STREAM0 || streamId == STREAM1 ? 100L : 0L;
+            delta.replay(new S3StreamRecord().setStreamId(streamId).setStartOffset(startOffset));
+        }
+        List<NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset> entries = new ArrayList<>();
+        for (long streamId = 0; streamId < 10_002; streamId++) {
+            long endOffset = streamId == STREAM1 ? 50L : 200L;
+            entries.add(new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+                .setStreamId(streamId).setStartOffset(0L).setEndOffset(endOffset));
+        }
+        entries.add(new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+            .setStreamId(20_000L).setStartOffset(0L).setEndOffset(200L));
+        delta.replay(new NodeWALUncommittedOffsetsRecord().setNodeId(BROKER0).setEntries(entries));
+        S3StreamsMetadataImage image = delta.apply();
+
+        RecordListWriter writer = new RecordListWriter();
+        image.write(writer, new ImageWriterOptions.Builder().build());
+        List<NodeWALUncommittedOffsetsRecord> records = writer.records().stream()
+            .map(ApiMessageAndVersion::message)
+            .filter(NodeWALUncommittedOffsetsRecord.class::isInstance)
+            .map(NodeWALUncommittedOffsetsRecord.class::cast)
+            .collect(Collectors.toList());
+        assertEquals(List.of(10_000, 1), records.stream().map(record -> record.entries().size())
+            .collect(Collectors.toList()));
+        NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset canonical = records.stream()
+            .flatMap(record -> record.entries().stream())
+            .filter(entry -> entry.streamId() == STREAM0)
+            .findFirst().orElseThrow();
+        assertEquals(100L, canonical.startOffset());
+        assertTrue(records.stream().flatMap(record -> record.entries().stream())
+            .noneMatch(entry -> entry.streamId() == STREAM1));
+        assertTrue(records.stream().flatMap(record -> record.entries().stream())
+            .noneMatch(entry -> entry.streamId() == 20_000L));
+
+        S3StreamsMetadataDelta snapshotDelta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
+        RecordTestUtils.replayAll(snapshotDelta, writer.records());
+        Map<Long, NodeWALUncommittedOffset> snapshotOffsets = snapshotDelta.apply()
+            .getNodeMetadata(BROKER0).uncommittedOffsets();
+        assertEquals(10_001, snapshotOffsets.size());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 100L, 200L), snapshotOffsets.get(STREAM0));
+        assertFalse(snapshotOffsets.containsKey(STREAM1));
+    }
+
+    /**
+     * Given an older image with multiple entries, verify completing a snapshot removes entries
+     * absent from all of its chunks while retaining replayed entries.
+     */
+    @Test
+    public void testNodeWALUncommittedOffsetSnapshotCompletionRemovesAbsentEntries() {
+        S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
+        delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER0));
+        delta.replay(new NodeWALUncommittedOffsetsRecord().setNodeId(BROKER0).setEntries(List.of(
+            new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+                .setStreamId(STREAM0).setStartOffset(0L).setEndOffset(10L),
+            new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+                .setStreamId(STREAM1).setStartOffset(0L).setEndOffset(10L))));
+        S3StreamsMetadataImage image = delta.apply();
+
+        delta = new S3StreamsMetadataDelta(image);
+        delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER0));
+        delta.replay(uncommittedRecord(BROKER0, STREAM1, 5L, 10L));
+        delta.finishSnapshot();
+        Map<Long, NodeWALUncommittedOffset> offsets = delta.apply()
+            .getNodeMetadata(BROKER0).uncommittedOffsets();
+        assertEquals(Map.of(STREAM1, new NodeWALUncommittedOffset(STREAM1, 5L, 10L)), offsets);
+    }
+
+    private static NodeWALUncommittedOffsetsRecord uncommittedRecord(
+        int nodeId, long streamId, long startOffset, long endOffset
+    ) {
+        return new NodeWALUncommittedOffsetsRecord().setNodeId(nodeId).setEntries(List.of(
+            new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+                .setStreamId(streamId).setStartOffset(startOffset).setEndOffset(endOffset)));
     }
 
     private void testToImageAndBack(S3StreamsMetadataImage image) {

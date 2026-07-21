@@ -23,6 +23,8 @@ import org.apache.kafka.common.metadata.S3StreamEndOffsetsRecord;
 import org.apache.kafka.image.writer.ImageWriter;
 import org.apache.kafka.image.writer.ImageWriterOptions;
 import org.apache.kafka.metadata.stream.InRangeObjects;
+import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
+import org.apache.kafka.metadata.stream.NodeWALUncommittedOffsetsRecords;
 import org.apache.kafka.metadata.stream.RangeMetadata;
 import org.apache.kafka.metadata.stream.S3StreamEndOffsetsCodec;
 import org.apache.kafka.metadata.stream.S3StreamObject;
@@ -132,6 +134,9 @@ public final class S3StreamsMetadataImage extends AbstractReferenceCounted {
 
         List<NodeS3StreamSetObjectMetadataImage> nodeMetadataList = this.nodeMetadataList();
         nodeMetadataList.forEach(v -> v.write(writer, options));
+        if (options.metadataVersion().autoMQVersion().isFastPartitionReassignmentSupported()) {
+            nodeMetadataList.forEach(node -> writeNodeWALUncommittedOffsets(writer, node));
+        }
 
         if (options.metadataVersion().autoMQVersion().isHugeClusterSupported()) {
             Map<Long, Long> streamEndOffsetMap = this.streamEndOffsets();
@@ -143,6 +148,23 @@ public final class S3StreamsMetadataImage extends AbstractReferenceCounted {
                 (short) 0
             ));
         }
+    }
+
+    private void writeNodeWALUncommittedOffsets(
+        ImageWriter writer, NodeS3StreamSetObjectMetadataImage node
+    ) {
+        List<NodeWALUncommittedOffset> entries = node.uncommittedOffsets().values()
+            .stream()
+            .sorted(Comparator.comparingLong(NodeWALUncommittedOffset::streamId))
+            .filter(entry -> getStreamMetadata(entry.streamId()) != null)
+            .map(entry -> {
+                S3StreamMetadataImage stream = getStreamMetadata(entry.streamId());
+                long startOffset = Math.max(stream.getStartOffset(), entry.startOffset());
+                return new NodeWALUncommittedOffset(entry.streamId(), startOffset, entry.endOffset());
+            })
+            .filter(entry -> entry.startOffset() < entry.endOffset())
+            .collect(Collectors.toList());
+        NodeWALUncommittedOffsetsRecords.create(node.getNodeId(), entries).forEach(writer::write);
     }
 
     public CompletableFuture<InRangeObjects> getObjects(long streamId, long startOffset, long endOffset, int limit,

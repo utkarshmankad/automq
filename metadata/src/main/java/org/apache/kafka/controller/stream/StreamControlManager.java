@@ -42,6 +42,7 @@ import org.apache.kafka.common.message.TrimStreamsRequestData.TrimStreamRequest;
 import org.apache.kafka.common.message.TrimStreamsResponseData.TrimStreamResponse;
 import org.apache.kafka.common.metadata.AssignedStreamIdRecord;
 import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
+import org.apache.kafka.common.metadata.NodeWALUncommittedOffsetsRecord;
 import org.apache.kafka.common.metadata.RangeRecord;
 import org.apache.kafka.common.metadata.RemoveNodeWALMetadataRecord;
 import org.apache.kafka.common.metadata.RemoveRangeRecord;
@@ -64,6 +65,8 @@ import org.apache.kafka.controller.QuorumController;
 import org.apache.kafka.controller.ReplicationControlManager;
 import org.apache.kafka.image.DeltaList;
 import org.apache.kafka.metadata.stream.RangeMetadata;
+import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
+import org.apache.kafka.metadata.stream.NodeWALUncommittedOffsetsRecords;
 import org.apache.kafka.metadata.stream.S3StreamEndOffsetsCodec;
 import org.apache.kafka.metadata.stream.S3StreamObject;
 import org.apache.kafka.metadata.stream.S3StreamSetObject;
@@ -475,16 +478,35 @@ public class StreamControlManager {
             // regard it as a redundant close operation, just return success
             return ControllerResult.of(Collections.emptyList(), resp);
         }
+        long closeEndOffset = request.endOffset();
+        if (closeEndOffset >= 0 && closeEndOffset < streamMetadata.endOffset()) {
+            resp.setErrorCode(Errors.OFFSET_NOT_MATCHED.code());
+            return ControllerResult.of(Collections.emptyList(), resp);
+        }
+
         // now the request is valid, update the stream's state
-        // stream update record
-        List<ApiMessageAndVersion> records = List.of(
-            new ApiMessageAndVersion(new S3StreamRecord()
+        List<ApiMessageAndVersion> records = new ArrayList<>();
+        records.add(new ApiMessageAndVersion(new S3StreamRecord()
                 .setStreamId(streamId)
                 .setEpoch(epoch)
                 .setRangeIndex(streamMetadata.currentRangeIndex())
                 .setStartOffset(streamMetadata.startOffset())
                 .setStreamState(StreamState.CLOSED.toByte()),
                 featureControlManager.autoMQVersion().streamRecordVersion()));
+        RangeMetadata range = streamMetadata.currentRangeMetadata();
+        if (closeEndOffset >= 0 && range.endOffset() != closeEndOffset) {
+            records.add(new ApiMessageAndVersion(new RangeRecord()
+                .setStreamId(streamId)
+                .setNodeId(range.nodeId())
+                .setStartOffset(range.startOffset())
+                .setEndOffset(closeEndOffset)
+                .setEpoch(range.epoch())
+                .setRangeIndex(range.rangeIndex()), (short) 0));
+        }
+        if (closeEndOffset > streamMetadata.endOffset()) {
+            records.addAll(NodeWALUncommittedOffsetsRecords.create(nodeId, List.of(
+                new NodeWALUncommittedOffset(streamId, streamMetadata.endOffset(), closeEndOffset))));
+        }
         log.info("[CloseStream] successfully close the stream. streamId={}, streamEpoch={}, nodeId={}, nodeEpoch={}",
             streamId, epoch, nodeId, nodeEpoch);
         return ControllerResult.atomicOf(records, resp);
@@ -1543,6 +1565,26 @@ public class StreamControlManager {
                 continue;
             }
             streamMetadata.endOffset(streamEndOffset.endOffset());
+        }
+    }
+
+    /**
+     * Replay node WAL responsibility entry upserts and equal-boundary tombstones. This method is
+     * invoked on the Controller event thread, and mutations participate in timeline snapshots.
+     */
+    public void replay(NodeWALUncommittedOffsetsRecord record) {
+        NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(record.nodeId());
+        if (nodeMetadata == null) {
+            log.error("nodeId={} not exist when replay NodeWALUncommittedOffsetsRecord", record.nodeId());
+            return;
+        }
+        for (NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset entry : record.entries()) {
+            if (entry.startOffset() < entry.endOffset()) {
+                nodeMetadata.uncommittedOffsets().put(entry.streamId(), new NodeWALUncommittedOffset(
+                    entry.streamId(), entry.startOffset(), entry.endOffset()));
+            } else if (entry.startOffset() == entry.endOffset()) {
+                nodeMetadata.uncommittedOffsets().remove(entry.streamId());
+            }
         }
     }
 
