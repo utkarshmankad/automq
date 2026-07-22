@@ -187,11 +187,16 @@ class ElasticLog(val metaStream: MetaStream,
         logSegmentManager.persistLogMeta()
     }
 
-    private def persistPartitionMeta(): Unit = {
+    private def persistPartitionMeta(closing: Boolean = false): Unit = {
         if (snapshotRead) {
             return
         }
-        persistMeta(metaStream, MetaKeyValue.of(MetaStream.PARTITION_META_KEY, ElasticPartitionMeta.encode(partitionMeta)))
+        val keyValue = MetaKeyValue.of(MetaStream.PARTITION_META_KEY, ElasticPartitionMeta.encode(partitionMeta))
+        if (closing) {
+            metaStream.appendSyncForClose(keyValue)
+        } else {
+            persistMeta(metaStream, keyValue)
+        }
         if (isDebugEnabled) {
             debug(s"${logIdent}save partition meta $partitionMeta")
         }
@@ -500,6 +505,13 @@ class ElasticLog(val metaStream: MetaStream,
      * ref. LocalLog#close
      */
     override private[log] def close(): Unit = {
+        // AutoMQ inject start
+        if (metaStream.isFenced && !metaStream.isClosing) {
+            closeStreams().get()
+            return
+        }
+        metaStream.beginClose()
+        // AutoMQ inject end
         // already flush in UnifiedLog#close, so it's safe to set cleaned shutdown.
         partitionMeta.setCleanedShutdown(true)
         partitionMeta.setStartOffset(logStartOffset)
@@ -510,9 +522,27 @@ class ElasticLog(val metaStream: MetaStream,
             CoreUtils.swallow(segments.close(), this)
             // https://github.com/AutoMQ/automq/issues/2038
             // ElasticLogMeta should be saved after all segments are closed cause of the last segment may append new time index when close.
-            CoreUtils.swallow(persistLogMeta(), this)
-            CoreUtils.swallow(persistPartitionMeta(), this)
-            CoreUtils.swallow(closeStreams().get(), this)
+            // AutoMQ inject start
+            var closeFailure: Throwable = null
+            def runCloseStep(step: => Unit): Unit = {
+                try {
+                    step
+                } catch {
+                    case ex: Throwable =>
+                        if (closeFailure == null) {
+                            closeFailure = ex
+                        } else {
+                            closeFailure.addSuppressed(ex)
+                        }
+                }
+            }
+            runCloseStep(logSegmentManager.persistLogMetaForClose())
+            runCloseStep(persistPartitionMeta(closing = true))
+            runCloseStep(closeStreams().get())
+            if (closeFailure != null) {
+                throw closeFailure
+            }
+            // AutoMQ inject end
         }
         info("log closed")
     }
@@ -823,7 +853,7 @@ object ElasticLog extends Logging {
             }
 
             val producerStateManager = new ElasticProducerStateManager(topicPartition, dir,
-                maxTransactionTimeoutMs, producerStateManagerConfig, time, snapshotsMap, kv => metaStream.append(kv).thenApply(_ => null))
+                maxTransactionTimeoutMs, producerStateManagerConfig, time, snapshotsMap, kv => metaStream.appendProducerSnapshot(kv).thenApply(_ => null))
 
             val logMeta: ElasticLogMeta = metaMap.get(MetaStream.LOG_META_KEY).map(m => m.asInstanceOf[ElasticLogMeta]).getOrElse(new ElasticLogMeta())
             logStreamManager = new ElasticLogStreamManager(logMeta.getStreamMap, client.streamClient(), replicationFactor, leaderEpoch, streamTags, false)

@@ -35,12 +35,14 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -78,6 +80,11 @@ public class MetaStream implements Stream {
      * trimFuture is used to record a trim task. It may be cancelled and rescheduled.
      */
     private ScheduledFuture<?> compactionFuture;
+
+    private final Set<CompletableFuture<?>> inflightMutations = new HashSet<>();
+    private volatile State state = State.OPEN;
+    private CompletableFuture<MetaStreamHandoff> frozenHandoffFuture;
+    private Throwable mutationFailure;
 
     /**
      * closed is used to record if the stream is fenced.
@@ -133,16 +140,47 @@ public class MetaStream implements Stream {
     }
 
     public synchronized CompletableFuture<AppendResult> append(MetaKeyValue kv) {
-        metaCache.put(kv.getKey(), new MetadataValue(nextOffset(), kv.getValue()));
-        return append0(kv).thenApply(result -> {
-            tryCompaction();
-            return result;
-        });
+        if (state != State.OPEN) {
+            return frozenMutation("append");
+        }
+        return appendAndTrack(kv);
+    }
+
+    synchronized CompletableFuture<AppendResult> appendForClose(MetaKeyValue kv) {
+        if (state != State.CLOSING) {
+            return frozenMutation("append close metadata");
+        }
+        return appendAndTrack(kv);
+    }
+
+    synchronized CompletableFuture<AppendResult> appendProducerSnapshot(MetaKeyValue kv) {
+        if (state != State.OPEN && state != State.CLOSING) {
+            return frozenMutation("append producer snapshot");
+        }
+        return appendAndTrack(kv);
+    }
+
+    private CompletableFuture<AppendResult> appendAndTrack(MetaKeyValue kv) {
+        ByteBuffer encoded = MetaKeyValue.encode(kv);
+        CompletableFuture<AppendResult> appendFuture = appendEncoded(kv.getKey(), kv.getValue(), encoded)
+            .thenApply(result -> {
+                tryCompaction();
+                return result;
+            });
+        return trackMutation(appendFuture);
     }
 
     public AppendResult appendSync(MetaKeyValue kv) throws IOException {
+        return awaitAppend(append(kv));
+    }
+
+    AppendResult appendSyncForClose(MetaKeyValue kv) throws IOException {
+        return awaitAppend(appendForClose(kv));
+    }
+
+    private AppendResult awaitAppend(CompletableFuture<AppendResult> appendFuture) throws IOException {
         try {
-            return append(kv).get();
+            return appendFuture.get();
         } catch (InterruptedException e) {
             throw new RuntimeException(e);
         } catch (ExecutionException e) {
@@ -160,8 +198,18 @@ public class MetaStream implements Stream {
      *
      * @return a future of append result
      */
-    private synchronized CompletableFuture<AppendResult> append0(MetaKeyValue kv) {
-        return innerStream.append(new DefaultRecordBatch(1, System.currentTimeMillis(), Collections.emptyMap(), MetaKeyValue.encode(kv)));
+    private CompletableFuture<AppendResult> appendEncoded(String key, ByteBuffer value, ByteBuffer encoded) {
+        ByteBuffer storedEncoded = copy(encoded);
+        CompletableFuture<AppendResult> appendFuture = innerStream.append(new DefaultRecordBatch(
+            1, System.currentTimeMillis(), Collections.emptyMap(), encoded.duplicate()));
+        return appendFuture.thenApply(result -> {
+            synchronized (this) {
+                MetadataValue newValue = new MetadataValue(result.baseOffset(), value, storedEncoded);
+                metaCache.compute(key, (ignored, current) -> current == null || current.offset < result.baseOffset()
+                    ? newValue : current);
+            }
+            return result;
+        });
     }
 
     @Override
@@ -170,22 +218,71 @@ public class MetaStream implements Stream {
     }
 
     @Override
-    public CompletableFuture<Void> trim(long newStartOffset) {
-        return innerStream.trim(newStartOffset);
+    public synchronized CompletableFuture<Void> trim(long newStartOffset) {
+        if (state != State.OPEN) {
+            return frozenMutation("trim");
+        }
+        return trackMutation(innerStream.trim(newStartOffset));
     }
 
     @Override
     public CompletableFuture<Void> close() {
-        if (compactionFuture != null) {
-            compactionFuture.cancel(true);
-        }
-        return doCompaction(true)
-                .thenRun(innerStream::close)
-                .thenRun(() -> fenced = true);
+        return freeze()
+            .thenCompose(handoff -> innerStream.close())
+            .thenRun(() -> fenced = true);
     }
 
     public boolean isFenced() {
-        return fenced;
+        return fenced || state != State.OPEN;
+    }
+
+    boolean isClosing() {
+        return state == State.CLOSING;
+    }
+
+    synchronized void beginClose() {
+        if (state == State.OPEN) {
+            state = State.CLOSING;
+            if (compactionFuture != null) {
+                compactionFuture.cancel(true);
+                compactionFuture = null;
+            }
+        }
+    }
+
+    /**
+     * Permanently rejects new mutations, drains mutations already admitted, and captures one immutable handoff.
+     * A failed freeze remains terminal and the MetaStream never becomes writable again.
+     *
+     * @return the handoff containing the latest record for each key and the matching exclusive end offset
+     */
+    public synchronized CompletableFuture<MetaStreamHandoff> freeze() {
+        if (frozenHandoffFuture != null) {
+            return frozenHandoffFuture;
+        }
+        state = State.FREEZING;
+        if (compactionFuture != null) {
+            compactionFuture.cancel(true);
+            compactionFuture = null;
+        }
+        CompletableFuture<Void> drainFuture = mutationFailure == null
+            ? CompletableFuture.allOf(inflightMutations.toArray(new CompletableFuture<?>[0]))
+            : CompletableFuture.failedFuture(mutationFailure);
+        frozenHandoffFuture = drainFuture
+            .thenApply(nil -> captureFrozenHandoff());
+        return frozenHandoffFuture;
+    }
+
+    /**
+     * Attempts MetaStream latest-value compaction while it is writable.
+     *
+     * @return a future that fails explicitly once freeze has started
+     */
+    public synchronized CompletableFuture<Void> compact() {
+        if (state != State.OPEN) {
+            return frozenMutation("compact");
+        }
+        return trackMutation(doCompaction());
     }
 
     @Override
@@ -206,7 +303,8 @@ public class MetaStream implements Stream {
      *
      * @return meta keyValues map
      */
-    public Map<String, Object> replay() throws IOException {
+    public synchronized Map<String, Object> replay() throws IOException {
+        ensureOpen("replay");
         replayDone = false;
         metaCache.clear();
         boolean summaryEnabled = LOGGER.isDebugEnabled();
@@ -233,7 +331,8 @@ public class MetaStream implements Stream {
                 for (RecordBatchWithContext context : fetchRst.recordBatchList()) {
                     try {
                         MetaKeyValue kv = MetaKeyValue.decode(Unpooled.copiedBuffer(context.rawPayload()).nioBuffer());
-                        metaCache.put(kv.getKey(), new MetadataValue(context.baseOffset(), kv.getValue()));
+                        ByteBuffer encoded = Unpooled.copiedBuffer(context.rawPayload()).nioBuffer();
+                        metaCache.put(kv.getKey(), new MetadataValue(context.baseOffset(), kv.getValue(), encoded));
                         totalValueSize += kv.getValue().remaining();
                         if (summaryEnabled) {
                             sb.append("(key: ").append(kv.getKey()).append(", offset: ").append(context.baseOffset()).append(", value size: ").append(kv.getValue().remaining()).append("); ");
@@ -290,18 +389,24 @@ public class MetaStream implements Stream {
         return metaMap;
     }
 
-    private void tryCompaction() {
-        if (compactionFuture != null) {
+    private synchronized void tryCompaction() {
+        if (state != State.OPEN || compactionFuture != null) {
             return;
         }
         // trigger after 10s to avoid compacting too quick
         compactionFuture = scheduler.schedule(() -> {
-            doCompaction(false);
-            this.compactionFuture = null;
+            compact().whenComplete((nil, ex) -> {
+                synchronized (this) {
+                    compactionFuture = null;
+                }
+                if (ex != null) {
+                    LOGGER.error("{} MetaStream compaction failed", logIdent, ex);
+                }
+            });
         }, 10, TimeUnit.SECONDS);
     }
 
-    private synchronized CompletableFuture<Void> doCompaction(boolean force) {
+    private synchronized CompletableFuture<Void> doCompaction() {
         if (!replayDone) {
             return CompletableFuture.completedFuture(null);
         }
@@ -312,45 +417,104 @@ public class MetaStream implements Stream {
             return CompletableFuture.completedFuture(null);
         }
         double hollowRate = 1 - (double) metaCache.size() / size;
-        if (!force && hollowRate < COMPACTION_HOLLOW_RATE) {
+        if (hollowRate < COMPACTION_HOLLOW_RATE) {
             return CompletableFuture.completedFuture(null);
         }
-        MetadataValue last = null;
-        for (MetadataValue value : metaCache.values()) {
-            if (last == null || value.offset > last.offset) {
-                last = value;
-            }
-        }
-        List<MetaKeyValue> overwrite = new LinkedList<>();
-        for (Map.Entry<String, MetadataValue> entry : metaCache.entrySet()) {
-            String key = entry.getKey();
-            MetadataValue value = entry.getValue();
-            if (value == last || (!force && last.timestamp - value.timestamp < COMPACTION_THRESHOLD_MS)) {
-                continue;
-            }
-            overwrite.add(MetaKeyValue.of(key, value.value()));
-        }
+        List<Map.Entry<String, MetadataValue>> overwrite = compactionOverwrite();
         if (overwrite.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
-        CompletableFuture<Void> overwriteCf = CompletableFuture.allOf(overwrite.stream().map(this::append).toArray(CompletableFuture[]::new));
+        CompletableFuture<Void> overwriteCf = CompletableFuture.allOf(overwrite.stream()
+            .map(entry -> appendEncoded(entry.getKey(), entry.getValue().value(), entry.getValue().encoded()))
+            .toArray(CompletableFuture[]::new));
         OptionalLong minOffset = metaCache.values().stream().mapToLong(v -> v.offset).min();
         // await overwrite complete then trim to the minimum offset in metaCache
-        return overwriteCf.thenAccept(nil -> minOffset.ifPresent(this::trim));
+        return overwriteCf.thenCompose(nil -> minOffset.isPresent()
+            ? innerStream.trim(minOffset.getAsLong())
+            : CompletableFuture.completedFuture(null));
+    }
+
+    private List<Map.Entry<String, MetadataValue>> compactionOverwrite() {
+        Optional<MetadataValue> last = metaCache.values().stream()
+            .max(Comparator.comparingLong(value -> value.offset));
+        if (last.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return metaCache.entrySet().stream()
+            .filter(entry -> shouldOverwrite(entry.getValue(), last.get()))
+            .toList();
+    }
+
+    private boolean shouldOverwrite(MetadataValue value, MetadataValue last) {
+        return value != last && last.timestamp - value.timestamp >= COMPACTION_THRESHOLD_MS;
+    }
+
+    private synchronized MetaStreamHandoff captureFrozenHandoff() {
+        List<MetaStreamHandoffRecord> records = metaCache.values().stream()
+            .sorted(Comparator.comparingLong(value -> value.offset))
+            .map(value -> new MetaStreamHandoffRecord(value.offset, value.encoded()))
+            .toList();
+        MetaStreamHandoff handoff = new MetaStreamHandoff(nextOffset(), records);
+        state = State.FROZEN;
+        return handoff;
+    }
+
+    private synchronized <T> CompletableFuture<T> trackMutation(CompletableFuture<T> mutation) {
+        inflightMutations.add(mutation);
+        mutation.whenComplete((nil, ex) -> {
+            synchronized (this) {
+                inflightMutations.remove(mutation);
+                if (ex != null && mutationFailure == null) {
+                    mutationFailure = ex;
+                }
+            }
+        });
+        return mutation;
+    }
+
+    private void ensureOpen(String mutation) {
+        if (state != State.OPEN) {
+            throw new IllegalStateException("MetaStream is frozen; cannot " + mutation);
+        }
+    }
+
+    private <T> CompletableFuture<T> frozenMutation(String mutation) {
+        return CompletableFuture.failedFuture(
+            new IllegalStateException("MetaStream is frozen; cannot " + mutation));
+    }
+
+    static ByteBuffer copy(ByteBuffer source) {
+        ByteBuffer copy = ByteBuffer.allocate(source.remaining());
+        copy.put(source.duplicate());
+        copy.flip();
+        return copy;
     }
 
     static class MetadataValue {
         private final ByteBuffer value;
+        private final ByteBuffer encoded;
         final long offset;
         final long timestamp = System.currentTimeMillis();
 
-        public MetadataValue(long offset, ByteBuffer value) {
+        public MetadataValue(long offset, ByteBuffer value, ByteBuffer encoded) {
             this.offset = offset;
-            this.value = value;
+            this.value = copy(value).asReadOnlyBuffer();
+            this.encoded = copy(encoded).asReadOnlyBuffer();
         }
 
         public ByteBuffer value() {
             return value.duplicate();
         }
+
+        public ByteBuffer encoded() {
+            return encoded.duplicate();
+        }
+    }
+
+    private enum State {
+        OPEN,
+        CLOSING,
+        FREEZING,
+        FROZEN
     }
 }

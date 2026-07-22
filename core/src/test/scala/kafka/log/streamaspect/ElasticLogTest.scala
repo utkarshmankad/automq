@@ -212,6 +212,25 @@ class ElasticLogTest {
         assertThrows(classOf[IOException], () => appendRecords(kvsToRecords(keyValues), initialOffset = 2L))
     }
 
+    /**
+     * Given close has begun, when the log closes, then final log and cleaned-shutdown partition metadata are frozen.
+     */
+    @Test
+    def testLogCloseAfterBeginClosePersistsCleanedShutdownMetadata(): Unit = {
+        log.metaStream.beginClose()
+
+        log.close()
+
+        val handoff = log.metaStream.freeze().join()
+        val metadata = handoff.records().asScala
+            .map(record => MetaKeyValue.decode(record.encodedMetaKeyValue()))
+            .map(keyValue => keyValue.getKey -> keyValue)
+            .toMap
+        assertTrue(metadata.contains(MetaStream.LOG_META_KEY))
+        assertTrue(metadata.contains(MetaStream.PARTITION_META_KEY))
+        assertTrue(ElasticPartitionMeta.decode(metadata(MetaStream.PARTITION_META_KEY).getValue).getCleanedShutdown)
+    }
+
     @Test
     def testLogCloseIdempotent(): Unit = {
         log.close()

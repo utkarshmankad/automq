@@ -125,14 +125,26 @@ public class ElasticLogSegmentManager {
     }
 
     public ElasticLogMeta persistLogMeta() {
+        return persistLogMeta(false);
+    }
+
+    ElasticLogMeta persistLogMetaForClose() {
+        return persistLogMeta(true);
+    }
+
+    private ElasticLogMeta persistLogMeta(boolean closing) {
         try {
-            return asyncPersistLogMeta().get();
+            return asyncPersistLogMeta(closing).get();
         } catch (Throwable e) {
             throw new RuntimeException(e);
         }
     }
 
     public CompletableFuture<ElasticLogMeta> asyncPersistLogMeta() {
+        return asyncPersistLogMeta(false);
+    }
+
+    private CompletableFuture<ElasticLogMeta> asyncPersistLogMeta(boolean closing) {
         ElasticLogMeta meta;
         Map<String, Long> trimOffsets;
 
@@ -157,7 +169,8 @@ public class ElasticLogSegmentManager {
         }
 
         MetaKeyValue kv = MetaKeyValue.of(MetaStream.LOG_META_KEY, ElasticLogMeta.encode(meta));
-        return metaStream.append(kv).thenApply(nil -> {
+        CompletableFuture<?> appendFuture = closing ? metaStream.appendForClose(kv) : metaStream.append(kv);
+        return appendFuture.thenApply(nil -> {
             LOGGER.info("{} save log meta {}", logIdent, meta);
             trimStream(trimOffsets);
             return meta;

@@ -200,6 +200,9 @@ class ElasticUnifiedLog(_logStartOffset: Long,
 
     override def close(): Unit = {
         ElasticUnifiedLog.Logs.remove(elasticLog.topicPartition, this)
+        // AutoMQ inject start
+        elasticLog.metaStream.beginClose()
+        // AutoMQ inject end
         lock synchronized {
             maybeFlushMetadataFile()
             elasticLog.checkIfMemoryMappedBufferClosed()
@@ -212,10 +215,12 @@ class ElasticUnifiedLog(_logStartOffset: Long,
             }
             // flush all inflight data/index
             flush(true)
+        }
+        // Avoid holding the UnifiedLog lock while the append callback drains.
+        elasticLog.lastAppendAckFuture.get()
+        lock synchronized {
             elasticLog.close()
         }
-        // graceful await append ack
-        elasticLog.lastAppendAckFuture.get()
         elasticLog.isMemoryMappedBufferClosed = true
         // Since https://github.com/AutoMQ/automq/pull/2837 , AutoMQ won't create the partition directory when the partition opens
         // The deletion here aims to clean the old directory.

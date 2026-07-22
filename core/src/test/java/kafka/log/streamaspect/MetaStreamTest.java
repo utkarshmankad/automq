@@ -1,0 +1,212 @@
+/*
+ * Copyright 2025, AutoMQ HK Limited.
+ *
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package kafka.log.streamaspect;
+
+import com.automq.stream.DefaultRecordBatch;
+import com.automq.stream.api.AppendResult;
+import com.automq.stream.api.RecordBatch;
+import com.automq.stream.s3.context.AppendContext;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+
+import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+@Tag("S3Unit")
+public class MetaStreamTest {
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+
+    @AfterEach
+    public void tearDown() {
+        scheduler.shutdownNow();
+    }
+
+    /**
+     * Given a frozen MetaStream, when append, trim, or compaction is attempted, then each attempt fails visibly.
+     */
+    @Test
+    public void testFrozenMetaStreamRejectsMutations() {
+        MetaStream metaStream = new MetaStream(new MemoryClient.StreamImpl(1L), scheduler, "test");
+
+        metaStream.freeze().join();
+
+        assertFrozenFailure(() -> metaStream.append(MetaKeyValue.of("key", ByteBuffer.wrap(new byte[] {1}))).join());
+        assertFrozenFailure(() -> metaStream.trim(1L).join());
+        assertFrozenFailure(() -> metaStream.compact().join());
+    }
+
+    /**
+     * Given overwritten and unknown metadata keys, when freezing, then the handoff keeps only each latest raw record.
+     */
+    @Test
+    public void testFreezeBuildsLatestKeyValueHandoffWithOriginalRecords() {
+        MetaStream metaStream = new MetaStream(new MemoryClient.StreamImpl(1L), scheduler, "test");
+        MetaKeyValue oldLog = MetaKeyValue.of(MetaStream.LOG_META_KEY, ByteBuffer.wrap(new byte[] {1}));
+        MetaKeyValue unknown = MetaKeyValue.of("UNKNOWN_FUTURE_KEY", ByteBuffer.wrap(new byte[] {2, 3}));
+        MetaKeyValue latestLog = MetaKeyValue.of(MetaStream.LOG_META_KEY, ByteBuffer.wrap(new byte[] {4, 5, 6}));
+        metaStream.append(oldLog).join();
+        metaStream.append(unknown).join();
+        metaStream.append(latestLog).join();
+
+        MetaStreamHandoff handoff = metaStream.freeze().join();
+
+        assertEquals(3L, handoff.endOffset());
+        List<MetaStreamHandoffRecord> records = handoff.records();
+        assertEquals(2, records.size());
+        assertEquals(1L, records.get(0).baseOffset());
+        assertArrayEquals(bytes(MetaKeyValue.encode(unknown)), bytes(records.get(0).encodedMetaKeyValue()));
+        assertEquals(2L, records.get(1).baseOffset());
+        assertArrayEquals(bytes(MetaKeyValue.encode(latestLog)), bytes(records.get(1).encodedMetaKeyValue()));
+    }
+
+    /**
+     * Given replayed metadata history, when freezing, then reduction does not rewrite selected offsets or advance end.
+     */
+    @Test
+    public void testFreezeReducesReplayedRecordsWithoutRewritingOffsets() throws Exception {
+        MemoryClient.StreamImpl innerStream = new MemoryClient.StreamImpl(1L);
+        MetaKeyValue oldA = MetaKeyValue.of("A", ByteBuffer.wrap(new byte[] {1}));
+        MetaKeyValue latestB = MetaKeyValue.of("B", ByteBuffer.wrap(new byte[] {2}));
+        MetaKeyValue latestA = MetaKeyValue.of("A", ByteBuffer.wrap(new byte[] {3}));
+        appendRaw(innerStream, oldA);
+        appendRaw(innerStream, latestB);
+        appendRaw(innerStream, latestA);
+        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test");
+        metaStream.replay();
+
+        MetaStreamHandoff handoff = metaStream.freeze().join();
+
+        assertEquals(3L, handoff.endOffset());
+        assertEquals(2, handoff.records().size());
+        assertEquals(1L, handoff.records().get(0).baseOffset());
+        assertArrayEquals(bytes(MetaKeyValue.encode(latestB)),
+            bytes(handoff.records().get(0).encodedMetaKeyValue()));
+        assertEquals(2L, handoff.records().get(1).baseOffset());
+        assertArrayEquals(bytes(MetaKeyValue.encode(latestA)),
+            bytes(handoff.records().get(1).encodedMetaKeyValue()));
+    }
+
+    /**
+     * Given an admitted append at the freeze boundary, when later mutations race with freeze, then freeze drains only
+     * the admitted append and captures its record and end offset together.
+     */
+    @Test
+    public void testFreezeDrainsAdmittedAppendAndRejectsConcurrentMutations() {
+        BlockingAppendStream innerStream = new BlockingAppendStream(1L);
+        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test");
+        MetaKeyValue admitted = MetaKeyValue.of("key", ByteBuffer.wrap(new byte[] {7}));
+        metaStream.append(admitted);
+
+        CompletableFuture<MetaStreamHandoff> freezeFuture = metaStream.freeze();
+
+        assertFalse(freezeFuture.isDone());
+        assertFrozenFailure(() -> metaStream.append(MetaKeyValue.of("late", ByteBuffer.wrap(new byte[] {8}))).join());
+        assertFrozenFailure(() -> metaStream.trim(1L).join());
+        assertFrozenFailure(() -> metaStream.compact().join());
+        innerStream.completeAppend();
+
+        MetaStreamHandoff handoff = freezeFuture.join();
+        assertEquals(1L, handoff.endOffset());
+        assertEquals(1, handoff.records().size());
+        assertEquals(0L, handoff.records().get(0).baseOffset());
+        assertArrayEquals(bytes(MetaKeyValue.encode(admitted)),
+            bytes(handoff.records().get(0).encodedMetaKeyValue()));
+    }
+
+    /**
+     * Given an admitted mutation fails during freeze, when freeze is retried, then the failure stays visible and the
+     * MetaStream remains terminally non-writable.
+     */
+    @Test
+    public void testFailedFreezeCannotReturnToWritableState() {
+        BlockingAppendStream innerStream = new BlockingAppendStream(1L);
+        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test");
+        CompletableFuture<AppendResult> appendFuture =
+            metaStream.append(MetaKeyValue.of("key", ByteBuffer.wrap(new byte[] {1})));
+
+        innerStream.failAppend();
+
+        assertThrows(CompletionException.class, appendFuture::join);
+        CompletableFuture<MetaStreamHandoff> freezeFuture = metaStream.freeze();
+        assertThrows(CompletionException.class, freezeFuture::join);
+        assertThrows(CompletionException.class, () -> metaStream.freeze().join());
+        assertFrozenFailure(() -> metaStream.append(MetaKeyValue.of("late", ByteBuffer.wrap(new byte[] {2}))).join());
+        assertFrozenFailure(() -> metaStream.trim(1L).join());
+        assertFrozenFailure(() -> metaStream.compact().join());
+    }
+
+    private static void assertFrozenFailure(Runnable operation) {
+        CompletionException exception = assertThrows(CompletionException.class, operation::run);
+        assertInstanceOf(IllegalStateException.class, exception.getCause());
+    }
+
+    private static byte[] bytes(ByteBuffer buffer) {
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.duplicate().get(bytes);
+        return bytes;
+    }
+
+    private static void appendRaw(MemoryClient.StreamImpl stream, MetaKeyValue keyValue) {
+        stream.append(new DefaultRecordBatch(
+            1, 0L, Collections.emptyMap(), MetaKeyValue.encode(keyValue))).join();
+    }
+
+    private static final class BlockingAppendStream extends MemoryClient.StreamImpl {
+        private final AtomicLong nextOffset = new AtomicLong();
+        private final CompletableFuture<AppendResult> appendFuture = new CompletableFuture<>();
+
+        private BlockingAppendStream(long streamId) {
+            super(streamId);
+        }
+
+        @Override
+        public long nextOffset() {
+            return nextOffset.get();
+        }
+
+        @Override
+        public synchronized CompletableFuture<AppendResult> append(AppendContext context, RecordBatch recordBatch) {
+            long baseOffset = nextOffset.getAndAdd(recordBatch.count());
+            return appendFuture.thenApply(nil -> () -> baseOffset);
+        }
+
+        private void completeAppend() {
+            appendFuture.complete(() -> 0L);
+        }
+
+        private void failAppend() {
+            appendFuture.completeExceptionally(new IllegalStateException("append failed"));
+        }
+    }
+}
