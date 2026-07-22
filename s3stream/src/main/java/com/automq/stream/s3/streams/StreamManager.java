@@ -29,6 +29,15 @@ import java.util.concurrent.CompletableFuture;
 public interface StreamManager {
 
     /**
+     * Returns whether stream close may transfer ownership before force upload completes.
+     *
+     * @return true when fast close is supported by the finalized cluster version
+     */
+    default boolean isFastCloseSupported() {
+        return false;
+    }
+
+    /**
      * Get current server opening streams.
      * When server is starting or recovering, WAL in EBS need streams offset to determine the recover point.
      *

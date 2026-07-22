@@ -39,7 +39,9 @@ import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -58,6 +60,17 @@ public class ControllerStreamManagerTest {
     public void testEndOffsetEmissionIsGatedByFinalizedVersion() {
         assertEquals(-1L, captureCloseRequest(AutoMQVersion.V5, 10L).endOffset());
         assertEquals(10L, captureCloseRequest(AutoMQVersion.V6, 10L).endOffset());
+    }
+
+    /**
+     * Given finalized V5 and V6 cluster versions, fast close capability follows the finalized version gate.
+     */
+    @Test
+    public void testFastCloseCapabilityIsGatedByFinalizedVersion() {
+        assertFalse(new ControllerStreamManager(null, null, 1, 2L,
+            () -> AutoMQVersion.V5, false).isFastCloseSupported());
+        assertTrue(new ControllerStreamManager(null, null, 1, 2L,
+            () -> AutoMQVersion.V6, false).isFastCloseSupported());
     }
 
     /**

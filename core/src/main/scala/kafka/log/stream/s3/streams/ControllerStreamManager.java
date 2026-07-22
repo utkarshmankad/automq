@@ -95,6 +95,14 @@ public class ControllerStreamManager implements StreamManager {
         this.streamCloseHook = id -> CompletableFuture.completedFuture(null);
     }
 
+    /**
+     * Returns whether the finalized cluster version supports ownership transfer before force upload completes.
+     */
+    @Override
+    public boolean isFastCloseSupported() {
+        return version.get().isFastPartitionReassignmentSupported();
+    }
+
     @Override
     public CompletableFuture<List<StreamMetadata>> getOpeningStreams() {
         GetOpeningStreamsRequestData request = new GetOpeningStreamsRequestData()
