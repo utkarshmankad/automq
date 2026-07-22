@@ -461,6 +461,124 @@ public class StreamControlManagerTest {
         assertTrue(manager.nodesMetadata().get(BROKER0).uncommittedOffsets().isEmpty());
     }
 
+    /**
+     * Given a completed fast close, verify an exact retry is record-free, a conflicting retry is
+     * rejected, and an old owner cannot retry after a new owner opens the stream.
+     */
+    @Test
+    public void testV6FastCloseRetryIsIdempotentAndFencedAfterReopen() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+
+        ControllerResult<CloseStreamResponse> close = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L));
+        replay(manager, close.records());
+
+        ControllerResult<CloseStreamResponse> exactRetry = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L));
+        assertEquals(Errors.NONE.code(), exactRetry.response().errorCode());
+        assertTrue(exactRetry.records().isEmpty());
+
+        ControllerResult<CloseStreamResponse> conflictingRetry = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(101L));
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), conflictingRetry.response().errorCode());
+        assertTrue(conflictingRetry.records().isEmpty());
+
+        openStream(BROKER1, EPOCH1, STREAM0);
+        ControllerResult<CloseStreamResponse> staleRetry = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L));
+        assertEquals(Errors.STREAM_FENCED.code(), staleRetry.response().errorCode());
+        assertTrue(staleRetry.records().isEmpty());
+    }
+
+    /**
+     * Given historical commits have advanced a fast-close entry, verify an exact close retry does
+     * not recreate the original responsibility interval.
+     */
+    @Test
+    public void testV6FastCloseRetryDoesNotRecreateAdvancedEntry() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        ControllerResult<CommitStreamSetObjectResponseData> commit = commitRange(
+            BROKER0, BROKER_EPOCH0, 1L, 0L, 40L);
+        assertEquals(Errors.NONE.code(), commit.response().errorCode());
+        replay(manager, commit.records());
+
+        ControllerResult<CloseStreamResponse> retry = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L));
+        assertEquals(Errors.NONE.code(), retry.response().errorCode());
+        assertTrue(retry.records().isEmpty());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 40L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+    }
+
+    /**
+     * Given a node retains active historical WAL responsibility, verify both normal open and a
+     * same-epoch retry open are rejected until that responsibility becomes inactive.
+     */
+    @Test
+    public void testOpenRejectsActiveHistoricalEntryForTargetNode() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+
+        ControllerResult<OpenStreamResponse> retryOpen = manager.openStream(BROKER0, BROKER_EPOCH0,
+            new OpenStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0));
+        assertEquals(Errors.STREAM_NOT_CLOSED.code(), retryOpen.response().errorCode());
+        assertTrue(retryOpen.records().isEmpty());
+
+        openStream(BROKER1, EPOCH1, STREAM0);
+        replay(manager, manager.closeStream(BROKER1, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH1)).records());
+        ControllerResult<OpenStreamResponse> normalOpen = manager.openStream(BROKER0, BROKER_EPOCH0,
+            new OpenStreamRequest().setStreamId(STREAM0).setStreamEpoch(2L));
+        assertEquals(Errors.STREAM_NOT_CLOSED.code(), normalOpen.response().errorCode());
+        assertTrue(normalOpen.records().isEmpty());
+    }
+
+    /**
+     * Given trim makes a raw historical entry inactive, verify open succeeds at the logical end
+     * without physically deleting that entry.
+     */
+    @Test
+    public void testOpenPermitsAndRetainsInactiveHistoricalEntry() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+        replay(manager, manager.trimStream(BROKER1, BROKER_EPOCH0, new TrimStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH1).setNewStartOffset(100L)).records());
+        replay(manager, manager.closeStream(BROKER1, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH1)).records());
+
+        NodeWALUncommittedOffset inactiveEntry =
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0);
+        ControllerResult<OpenStreamResponse> result = manager.openStream(BROKER0, BROKER_EPOCH0,
+            new OpenStreamRequest().setStreamId(STREAM0).setStreamEpoch(2L));
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        assertEquals(100L, result.response().nextOffset());
+        assertTrue(result.records().stream()
+            .noneMatch(record -> record.message() instanceof NodeWALUncommittedOffsetsRecord));
+        replay(manager, result.records());
+        assertEquals(inactiveEntry,
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).currentRangeMetadata().startOffset());
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).currentRangeMetadata().endOffset());
+    }
+
     @Test
     public void testCommitStreamSetObjectBasic() {
         Mockito.when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt())).then(ink -> {

@@ -266,6 +266,7 @@ public class StreamControlManager {
      *         <code>STREAM_NOT_CLOSED</code>
      *         <ol>
      *             <li> request with higher epoch but stream's state is <code>OPENED</code> </li>
+     *             <li> request node has active historical WAL responsibility for the stream </li>
      *         </ol>
      *     </li>
      *     <li>
@@ -316,6 +317,14 @@ public class StreamControlManager {
             resp.setErrorCode(Errors.STREAM_NOT_CLOSED.code());
             return ControllerResult.of(Collections.emptyList(), resp);
         }
+        // AutoMQ inject start
+        if (hasActiveWALResponsibility(streamMetadata, nodeId)) {
+            resp.setErrorCode(Errors.STREAM_NOT_CLOSED.code());
+            log.warn("[OpenStream] node has active historical WAL responsibility. streamId={}, nodeId={}, nodeEpoch={}",
+                streamId, nodeId, nodeEpoch);
+            return ControllerResult.of(Collections.emptyList(), resp);
+        }
+        // AutoMQ inject end
         int currentRangeOwner = streamMetadata.currentRangeOwner();
         if (nodeId != currentRangeOwner && lockedNodes.contains(currentRangeOwner)) {
             // Forbidden other nodes to open the stream if the last range is owned by a locked node
@@ -344,9 +353,10 @@ public class StreamControlManager {
             s3StreamRecord.setTags(tags);
         }
         records.add(new ApiMessageAndVersion(s3StreamRecord, autoMQVersion.streamRecordVersion()));
+        // AutoMQ inject start
         // get new range's start offset
-        // default regard this range is the first range in stream, use 0 as start offset
-        long nextRangeStartOffset = 0;
+        long nextRangeStartOffset = streamMetadata.endOffset();
+        // AutoMQ inject end
         if (newRangeIndex > 0) {
             // means that the new range is not the first range in stream, get the last range's end offset
             RangeMetadata lastRangeMetadata = streamMetadata.ranges().get(streamMetadata.currentRangeIndex());
@@ -358,11 +368,7 @@ public class StreamControlManager {
                 .setEndOffset(streamMetadata.endOffset())
                 .setEpoch(lastRangeMetadata.epoch())
                 .setRangeIndex(lastRangeMetadata.rangeIndex()), (short) 0));
-            nextRangeStartOffset = streamMetadata.endOffset();
         }
-        // Fix https://github.com/AutoMQ/automq/issues/1222
-        // Handle the case: trim offset beyond the range end offset
-        nextRangeStartOffset = Math.max(streamMetadata.startOffset(), nextRangeStartOffset);
         // range create record
         records.add(new ApiMessageAndVersion(new RangeRecord()
             .setStreamId(streamId)
@@ -406,11 +412,17 @@ public class StreamControlManager {
             resp.setErrorCode(Errors.STREAM_FENCED.code());
             return ControllerResult.of(Collections.emptyList(), resp);
         }
+        // AutoMQ inject start
+        if (hasActiveWALResponsibility(streamMetadata, (int) nodeId)) {
+            resp.setErrorCode(Errors.STREAM_NOT_CLOSED.code());
+            log.warn("[OpenStream] node has active historical WAL responsibility. streamId={}, nodeId={}, nodeEpoch={}",
+                streamId, nodeId, nodeEpoch);
+            return ControllerResult.of(Collections.emptyList(), resp);
+        }
         // epoch equals, node equals, regard it as redundant open operation, just return success
         resp.setStartOffset(streamMetadata.startOffset());
-        // Fix https://github.com/AutoMQ/automq/issues/1222
-        // Handle the case: trim offset beyond the end offset
-        resp.setNextOffset(Math.max(streamMetadata.startOffset(), streamMetadata.endOffset()));
+        resp.setNextOffset(streamMetadata.endOffset());
+        // AutoMQ inject end
         List<ApiMessageAndVersion> records = new ArrayList<>();
         if (streamMetadata.currentState() == StreamState.CLOSED) {
             records.add(new ApiMessageAndVersion(new S3StreamRecord()
@@ -448,6 +460,13 @@ public class StreamControlManager {
      *             <li> close stream with higher epoch </li>
      *         </ol>
      *     </li>
+     *     <li>
+     *         <code>OFFSET_NOT_MATCHED</code>:
+     *         <ol>
+     *             <li> fast close end offset is below the stream logical end </li>
+     *             <li> fast close retries a closed range with a different end offset </li>
+     *         </ol>
+     *     </li>
      * </ul>
      */
     public ControllerResult<CloseStreamResponse> closeStream(int nodeId, long nodeEpoch, CloseStreamRequest request) {
@@ -478,7 +497,12 @@ public class StreamControlManager {
         }
         StreamRuntimeMetadata streamMetadata = this.streamsMetadata.get(streamId);
         if (streamMetadata.currentState() == StreamState.CLOSED) {
-            // regard it as a redundant close operation, just return success
+            // AutoMQ inject start
+            if (request.endOffset() >= 0
+                && request.endOffset() != streamMetadata.currentRangeMetadata().endOffset()) {
+                resp.setErrorCode(Errors.OFFSET_NOT_MATCHED.code());
+            }
+            // AutoMQ inject end
             return ControllerResult.of(Collections.emptyList(), resp);
         }
         long closeEndOffset = request.endOffset();
@@ -514,6 +538,18 @@ public class StreamControlManager {
             streamId, epoch, nodeId, nodeEpoch);
         return ControllerResult.atomicOf(records, resp);
     }
+
+    // AutoMQ inject start
+    private boolean hasActiveWALResponsibility(StreamRuntimeMetadata streamMetadata, int nodeId) {
+        NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
+        if (nodeMetadata == null) {
+            return false;
+        }
+        NodeWALUncommittedOffset entry = nodeMetadata.uncommittedOffsets().get(streamMetadata.streamId());
+        return entry != null
+            && Math.max(streamMetadata.startOffset(), entry.startOffset()) < entry.endOffset();
+    }
+    // AutoMQ inject end
 
     public ControllerResult<TrimStreamResponse> trimStream(int nodeId, long nodeEpoch, TrimStreamRequest request) {
         long epoch = request.streamEpoch();
