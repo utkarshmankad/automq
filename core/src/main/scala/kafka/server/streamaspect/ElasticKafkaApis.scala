@@ -7,7 +7,7 @@ import com.automq.stream.utils.threads.S3StreamThreadPoolMonitor
 import com.yammer.metrics.core.Histogram
 import kafka.automq.interceptor.{ClientIdMetadata, NoopTrafficInterceptor, ProduceRequestArgs, TrafficInterceptor}
 import kafka.coordinator.transaction.TransactionCoordinator
-import kafka.log.streamaspect.{ElasticLogManager, ReadHint}
+import kafka.log.streamaspect.{ElasticLogManager, PartitionHandoff, PartitionHandoffCache, PartitionHandoffSender, ReadHint}
 import kafka.metrics.KafkaMetricsUtil
 import kafka.network.RequestChannel
 import kafka.server.QuotaFactory.QuotaManagers
@@ -20,7 +20,7 @@ import org.apache.kafka.admin.AdminUtils
 import org.apache.kafka.common.acl.AclOperation.{CLUSTER_ACTION, READ, WRITE}
 import org.apache.kafka.common.errors.{ApiException, UnsupportedCompressionTypeException}
 import org.apache.kafka.common.internals.FatalExitError
-import org.apache.kafka.common.message.{DeleteTopicsRequestData, FetchResponseData, MetadataResponseData}
+import org.apache.kafka.common.message.{AutomqPreparePartitionHandoffResponseData, DeleteTopicsRequestData, FetchResponseData, MetadataResponseData}
 import org.apache.kafka.common.metrics.Metrics
 import org.apache.kafka.common.network.{ListenerName, NetworkSend, Send}
 import org.apache.kafka.common.protocol.{ApiKeys, Errors}
@@ -28,7 +28,7 @@ import org.apache.kafka.common.record._
 import org.apache.kafka.common.replica.ClientMetadata
 import org.apache.kafka.common.replica.ClientMetadata.DefaultClientMetadata
 import org.apache.kafka.common.requests.ProduceResponse.PartitionResponse
-import org.apache.kafka.common.requests.s3.{AutomqGetPartitionSnapshotRequest, AutomqUpdateGroupRequest, AutomqUpdateGroupResponse, AutomqZoneRouterRequest}
+import org.apache.kafka.common.requests.s3.{AutomqGetPartitionSnapshotRequest, AutomqPreparePartitionHandoffRequest, AutomqPreparePartitionHandoffResponse, AutomqUpdateGroupRequest, AutomqUpdateGroupResponse, AutomqZoneRouterRequest}
 import org.apache.kafka.common.requests.{AbstractRequest, AbstractResponse, DeleteTopicsRequest, DeleteTopicsResponse, FetchMetadata => JFetchMetadata, FetchRequest, FetchResponse, ProduceRequest, ProduceResponse, RequestUtils}
 import org.apache.kafka.common.resource.Resource.CLUSTER_NAME
 import org.apache.kafka.common.resource.ResourceType.{CLUSTER, GROUP, TOPIC, TRANSACTIONAL_ID}
@@ -90,6 +90,9 @@ class ElasticKafkaApis(
   private val offsetForLeaderEpochExecutor: ExecutorService = Threads.newFixedFastThreadLocalThreadPoolWithMonitor(1, "kafka-apis-offset-for-leader-epoch-handle-executor", true, LoggerFactory.getLogger(ElasticKafkaApis.getClass))
 
   private var trafficInterceptor: TrafficInterceptor = new NoopTrafficInterceptor(this, metadataCache)
+  // AutoMQ inject start
+  private val stagedPartitionHandoffs = new PartitionHandoffCache()
+  // AutoMQ inject end
   private var snapshotAwaitReadySupplier: Supplier[CompletableFuture[Void]] = () => CompletableFuture.completedFuture(null)
   @volatile private var enterpriseFacadeRef: AnyRef = null
   private val brokerExtensionContext: BrokerExtensionContext = new ElasticBrokerExtensionContext
@@ -186,6 +189,9 @@ class ElasticKafkaApis(
       request.header.apiKey match {
         case ApiKeys.AUTOMQ_ZONE_ROUTER => handleZoneRouterRequest(request, requestLocal)
         case ApiKeys.AUTOMQ_GET_PARTITION_SNAPSHOT => handleGetPartitionSnapshotRequest(request, requestLocal)
+        // AutoMQ inject start
+        case ApiKeys.AUTOMQ_PREPARE_PARTITION_HANDOFF => handlePreparePartitionHandoffRequest(request)
+        // AutoMQ inject end
         case ApiKeys.DELETE_TOPICS => maybeForwardTopicDeletionToController(request, handleDeleteTopicsRequest)
         case ApiKeys.GET_NEXT_NODE_ID => forwardToControllerOrFail(request)
         case ApiKeys.AUTOMQ_UPDATE_GROUP => handleUpdateGroupRequest(request, requestLocal)
@@ -228,6 +234,9 @@ class ElasticKafkaApis(
            | ApiKeys.AUTOMQ_ZONE_ROUTER
            | ApiKeys.AUTOMQ_UPDATE_GROUP
            | ApiKeys.AUTOMQ_GET_PARTITION_SNAPSHOT
+           // AutoMQ inject start
+           | ApiKeys.AUTOMQ_PREPARE_PARTITION_HANDOFF
+           // AutoMQ inject end
            | ApiKeys.UPDATE_LICENSE
            | ApiKeys.DESCRIBE_LICENSE
            | ApiKeys.EXPORT_CLUSTER_MANIFEST => handleExtensionRequest(request, requestLocal)
@@ -921,6 +930,30 @@ class ElasticKafkaApis(
         null
       })
   }
+
+  // AutoMQ inject start
+  /**
+   * Atomically stages a whole prepare handoff request as an optional target-side performance hint.
+   */
+  def handlePreparePartitionHandoffRequest(request: RequestChannel.Request): Unit = {
+    val prepareRequest = request.body[AutomqPreparePartitionHandoffRequest]
+    if (!authorizeClusterActionForAutoMQRequest(request)) {
+      return
+    }
+    val handoffs = prepareRequest.data.handoffs.asScala.map(PartitionHandoff.fromProtocol).toList.asJava
+    val requestSize = PartitionHandoffSender.encodedRequestBodySize(handoffs)
+    val admitted = requestSize <= PartitionHandoffSender.DEFAULT_MAX_REQUEST_BODY_SIZE &&
+      stagedPartitionHandoffs.putAll(handoffs)
+    val error = if (admitted) Errors.NONE else Errors.INVALID_REQUEST
+    requestHelper.sendMaybeThrottle(request, new AutomqPreparePartitionHandoffResponse(
+      new AutomqPreparePartitionHandoffResponseData().setErrorCode(error.code)))
+  }
+
+  /**
+   * Returns this broker instance's ephemeral handoff cache for authorized target-side consumption.
+   */
+  def partitionHandoffCache: PartitionHandoffCache = stagedPartitionHandoffs
+  // AutoMQ inject end
 
   def setTrafficInterceptor(trafficInterceptor: TrafficInterceptor): Unit = {
     this.trafficInterceptor = trafficInterceptor
