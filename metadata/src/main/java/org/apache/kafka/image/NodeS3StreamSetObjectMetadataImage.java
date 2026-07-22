@@ -21,8 +21,8 @@ package org.apache.kafka.image;
 import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
 import org.apache.kafka.image.writer.ImageWriter;
 import org.apache.kafka.image.writer.ImageWriterOptions;
-import org.apache.kafka.metadata.stream.S3StreamSetObject;
 import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
+import org.apache.kafka.metadata.stream.S3StreamSetObject;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
 
 import com.automq.stream.s3.metadata.S3StreamConstant;
@@ -30,9 +30,9 @@ import com.automq.stream.s3.metadata.S3StreamConstant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.HashMap;
 import java.util.Objects;
 
 public class NodeS3StreamSetObjectMetadataImage {
