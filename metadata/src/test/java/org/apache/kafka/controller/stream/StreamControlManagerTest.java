@@ -64,8 +64,9 @@ import org.apache.kafka.controller.ControllerResult;
 import org.apache.kafka.controller.FeatureControlManager;
 import org.apache.kafka.controller.QuorumController;
 import org.apache.kafka.controller.ReplicationControlManager;
-import org.apache.kafka.metadata.stream.RangeMetadata;
 import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
+import org.apache.kafka.metadata.stream.RangeMetadata;
+import org.apache.kafka.metadata.stream.S3Object;
 import org.apache.kafka.metadata.stream.S3ObjectState;
 import org.apache.kafka.metadata.stream.S3StreamEndOffsetsCodec;
 import org.apache.kafka.metadata.stream.StreamEndOffset;
@@ -672,6 +673,8 @@ public class StreamControlManagerTest {
     @Test
     public void testCommitStreamSetObject_theSameStreamSetObject() {
         List<Long> committed = new LinkedList<>();
+        when(objectControlManager.getObject(anyLong())).thenAnswer(args -> committed.contains(args.getArgument(0))
+            ? new S3Object(args.getArgument(0), 999L, 0L, S3ObjectState.COMMITTED, 0) : null);
         when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt())).then(args -> {
             long objectId = args.getArgument(0);
             if (committed.contains(objectId)) {
@@ -715,6 +718,8 @@ public class StreamControlManagerTest {
     @Test
     public void testCommitStreamSetObject_theSameStreamObject() {
         List<Long> committed = new LinkedList<>();
+        when(objectControlManager.getObject(anyLong())).thenAnswer(args -> committed.contains(args.getArgument(0))
+            ? new S3Object(args.getArgument(0), 999L, 0L, S3ObjectState.COMMITTED, 0) : null);
         when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt())).then(args -> {
             long objectId = args.getArgument(0);
             if (objectId == NOOP_OBJECT_ID) {
@@ -757,6 +762,32 @@ public class StreamControlManagerTest {
         ControllerResult<CommitStreamSetObjectResponseData> result4 = manager.commitStreamSetObject(commitRequest0);
         assertEquals(Errors.NONE.code(), result4.response().errorCode());
         assertTrue(result4.records().isEmpty());
+    }
+
+    /**
+     * Given a missing main object and a committed nested object, verify main-object validation
+     * keeps precedence over the nested redundant short circuit.
+     */
+    @Test
+    public void testMissingMainObjectPrecedesRedundantStreamObject() {
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        when(objectControlManager.getObject(81L))
+            .thenReturn(new S3Object(81L, 999L, 0L, S3ObjectState.COMMITTED, 0));
+        when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt()))
+            .thenReturn(ControllerResult.of(Collections.emptyList(), Errors.OBJECT_NOT_EXIST));
+
+        CommitStreamSetObjectRequestData request = new CommitStreamSetObjectRequestData()
+            .setObjectId(80L)
+            .setNodeId(BROKER0)
+            .setObjectSize(999L)
+            .setStreamObjects(List.of(new StreamObject().setStreamId(STREAM0).setObjectId(81L)
+                .setObjectSize(999L).setStartOffset(0L).setEndOffset(10L)));
+        ControllerResult<CommitStreamSetObjectResponseData> result = manager.commitStreamSetObject(request);
+
+        assertEquals(Errors.OBJECT_NOT_EXIST.code(), result.response().errorCode());
+        assertTrue(result.records().isEmpty());
+        verify(objectControlManager, times(1)).commitObject(eq(80L), eq(999L), anyLong(), eq(0));
     }
 
     @Test
@@ -839,6 +870,289 @@ public class StreamControlManagerTest {
     }
 
     /**
+     * Given a fast-closed range with a new owner, verify historical and current-owner commits
+     * advance only their respective logical state and historical commits stay within the seal.
+     */
+    @Test
+    public void testHistoricalAndCurrentOwnerCommitsAreRoutedIndependently() {
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+
+        ControllerResult<CloseStreamResponse> closeResult = manager.closeStream(BROKER0, BROKER_EPOCH0,
+            new CloseStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L));
+        replay(manager, closeResult.records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+
+        ControllerResult<CommitStreamSetObjectResponseData> historical = commitRange(
+            BROKER0, BROKER_EPOCH0, 10L, 0L, 40L);
+        assertEquals(Errors.NONE.code(), historical.response().errorCode());
+        replay(manager, historical.records());
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 40L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+
+        ControllerResult<CommitStreamSetObjectResponseData> currentOwner = commitRange(
+            BROKER1, BROKER_EPOCH0, 11L, 100L, 120L);
+        assertEquals(Errors.NONE.code(), currentOwner.response().errorCode());
+        replay(manager, currentOwner.records());
+        assertEquals(120L, manager.streamsMetadata().get(STREAM0).endOffset());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 40L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+
+        ControllerResult<CommitStreamSetObjectResponseData> pastHistoricalEnd = commitRange(
+            BROKER0, BROKER_EPOCH0, 12L, 40L, 101L);
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), pastHistoricalEnd.response().errorCode());
+        assertTrue(pastHistoricalEnd.records().isEmpty());
+
+        ControllerResult<CommitStreamSetObjectResponseData> historicalComplete = commitRange(
+            BROKER0, BROKER_EPOCH0, 13L, 40L, 100L);
+        assertEquals(Errors.NONE.code(), historicalComplete.response().errorCode());
+        replay(manager, historicalComplete.records());
+        assertEquals(120L, manager.streamsMetadata().get(STREAM0).endOffset());
+        assertNull(manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+    }
+
+    /**
+     * Given trim over a historical range, verify late commits remain fenced, fully trimmed data
+     * preserves metadata without logical advances, and the first trim-cross advances the entry.
+     */
+    @Test
+    public void testHistoricalCommitClassificationAfterTrim() {
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+        replay(manager, manager.trimStream(BROKER1, BROKER_EPOCH0, new TrimStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH1).setNewStartOffset(40L)).records());
+
+        replay(manager, manager.getOpeningStreams(new GetOpeningStreamsRequestData()
+            .setNodeId(BROKER0).setNodeEpoch(1L)).records());
+        ControllerResult<CommitStreamSetObjectResponseData> fenced = commitRange(
+            BROKER0, BROKER_EPOCH0, 20L, 0L, 30L);
+        assertEquals(Errors.NODE_EPOCH_EXPIRED.code(), fenced.response().errorCode());
+        assertTrue(fenced.records().isEmpty());
+
+        ControllerResult<CommitStreamSetObjectResponseData> fullyTrimmed = commitRange(
+            BROKER0, 1L, 21L, 0L, 30L);
+        assertEquals(Errors.NONE.code(), fullyTrimmed.response().errorCode());
+        assertTrue(fullyTrimmed.records().stream().anyMatch(record -> record.message() instanceof S3StreamSetObjectRecord));
+        assertTrue(fullyTrimmed.records().stream().noneMatch(record -> record.message() instanceof S3StreamEndOffsetsRecord));
+        replay(manager, fullyTrimmed.records());
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 0L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+
+        ControllerResult<CommitStreamSetObjectResponseData> trimCross = commitRange(
+            BROKER0, 1L, 22L, 0L, 60L);
+        assertEquals(Errors.NONE.code(), trimCross.response().errorCode());
+        replay(manager, trimCross.records());
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 60L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+    }
+
+    /**
+     * Given duplicate or invalid live ranges, verify the complete batch is rejected without
+     * emitting any metadata records.
+     */
+    @Test
+    public void testInvalidCommitBatchProducesNoRecords() {
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        createAndOpenStream(BROKER0, EPOCH0);
+
+        CommitStreamSetObjectRequestData duplicateRequest = new CommitStreamSetObjectRequestData()
+            .setNodeId(BROKER0)
+            .setNodeEpoch(BROKER_EPOCH0)
+            .setObjectId(30L)
+            .setObjectStreamRanges(List.of(new ObjectStreamRange()
+                .setStreamId(STREAM0).setStartOffset(0L).setEndOffset(10L)))
+            .setStreamObjects(List.of(new StreamObject()
+                .setObjectId(31L).setStreamId(STREAM0).setStartOffset(0L).setEndOffset(10L)));
+        ControllerResult<CommitStreamSetObjectResponseData> duplicate = manager.commitStreamSetObject(duplicateRequest);
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), duplicate.response().errorCode());
+        assertTrue(duplicate.records().isEmpty());
+
+        CommitStreamSetObjectRequestData invalidRangeRequest = new CommitStreamSetObjectRequestData()
+            .setNodeId(BROKER0)
+            .setNodeEpoch(BROKER_EPOCH0)
+            .setObjectId(32L)
+            .setObjectStreamRanges(List.of(
+                new ObjectStreamRange().setStreamId(STREAM0).setStartOffset(0L).setEndOffset(10L),
+                new ObjectStreamRange().setStreamId(STREAM1).setStartOffset(10L).setEndOffset(20L)));
+        ControllerResult<CommitStreamSetObjectResponseData> invalidRange =
+            manager.commitStreamSetObject(invalidRangeRequest);
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), invalidRange.response().errorCode());
+        assertTrue(invalidRange.records().isEmpty());
+    }
+
+    /**
+     * Given a shared object containing deleted and live streams, verify the deleted range is
+     * terminal success, its node entry is removed, and the live range still commits.
+     */
+    @Test
+    public void testDeletedStreamRangeDoesNotFailSharedObject() {
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        replay(manager, manager.deleteStream(new DeleteStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0)).records());
+        createAndOpenStream(BROKER0, EPOCH0);
+
+        CommitStreamSetObjectRequestData request = new CommitStreamSetObjectRequestData()
+            .setNodeId(BROKER0)
+            .setNodeEpoch(BROKER_EPOCH0)
+            .setObjectId(40L)
+            .setObjectSize(999L)
+            .setObjectStreamRanges(List.of(
+                new ObjectStreamRange().setStreamId(STREAM0).setStartOffset(0L).setEndOffset(100L),
+                new ObjectStreamRange().setStreamId(STREAM1).setStartOffset(0L).setEndOffset(20L)));
+        ControllerResult<CommitStreamSetObjectResponseData> result = manager.commitStreamSetObject(request);
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        replay(manager, result.records());
+
+        assertNull(manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+        assertEquals(20L, manager.streamsMetadata().get(STREAM1).endOffset());
+        assertTrue(manager.nodesMetadata().get(BROKER0).streamSetObjects().containsKey(40L));
+    }
+
+    /**
+     * Given one historical, one current-owner, and one deleted range in a request, verify success
+     * updates all three atomically and a later invalid mixed request emits no records or advances.
+     */
+    @Test
+    public void testMixedHistoricalCurrentAndDeletedRangesAreAtomic() {
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM2).setStreamEpoch(EPOCH0).setEndOffset(50L)).records());
+        replay(manager, manager.deleteStream(new DeleteStreamRequest()
+            .setStreamId(STREAM2).setStreamEpoch(EPOCH0)).records());
+
+        ControllerResult<CommitStreamSetObjectResponseData> success = commitRanges(45L, List.of(
+            new ObjectStreamRange().setStreamId(STREAM0).setStartOffset(0L).setEndOffset(40L),
+            new ObjectStreamRange().setStreamId(STREAM1).setStartOffset(0L).setEndOffset(20L),
+            new ObjectStreamRange().setStreamId(STREAM2).setStartOffset(0L).setEndOffset(50L)));
+        assertEquals(Errors.NONE.code(), success.response().errorCode());
+        replay(manager, success.records());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 40L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+        assertEquals(20L, manager.streamsMetadata().get(STREAM1).endOffset());
+        assertNull(manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM2));
+
+        ControllerResult<CommitStreamSetObjectResponseData> invalid = commitRanges(46L, List.of(
+            new ObjectStreamRange().setStreamId(STREAM0).setStartOffset(40L).setEndOffset(60L),
+            new ObjectStreamRange().setStreamId(STREAM1).setStartOffset(30L).setEndOffset(40L),
+            new ObjectStreamRange().setStreamId(STREAM2).setStartOffset(0L).setEndOffset(50L)));
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), invalid.response().errorCode());
+        assertTrue(invalid.records().isEmpty());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 40L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+        assertEquals(20L, manager.streamsMetadata().get(STREAM1).endOffset());
+        verify(objectControlManager, times(1)).commitObject(anyLong(), anyLong(), anyLong(), anyInt());
+    }
+
+    /**
+     * Given active, inactive, and deleted-stream entries, verify failed and redundant commits do
+     * not mutate them and the first successful commit merges progress with complete cleanup.
+     */
+    @Test
+    public void testFirstSuccessfulCommitCleansInactiveAndDeletedEntries() {
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.trimStream(BROKER0, BROKER_EPOCH0, new TrimStreamRequest()
+            .setStreamId(STREAM1).setStreamEpoch(EPOCH0).setNewStartOffset(50L)).records());
+        manager.replay(new NodeWALUncommittedOffsetsRecord().setNodeId(BROKER0).setEntries(List.of(
+            new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+                .setStreamId(STREAM1).setStartOffset(0L).setEndOffset(50L),
+            new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+                .setStreamId(999L).setStartOffset(0L).setEndOffset(50L))));
+
+        when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt()))
+            .thenReturn(ControllerResult.of(Collections.emptyList(), Errors.REDUNDANT_OPERATION))
+            .thenReturn(ControllerResult.of(Collections.emptyList(), Errors.OBJECT_NOT_EXIST))
+            .thenAnswer(args -> ControllerResult.of(List.of(new ApiMessageAndVersion(new S3ObjectRecord()
+                .setObjectId(args.getArgument(0)).setObjectState(S3ObjectState.COMMITTED.toByte()),
+                (short) 0)), Errors.NONE));
+
+        ControllerResult<CommitStreamSetObjectResponseData> redundant = commitRange(
+            BROKER0, BROKER_EPOCH0, 50L, 0L, 40L);
+        assertEquals(Errors.NONE.code(), redundant.response().errorCode());
+        assertTrue(redundant.records().isEmpty());
+        assertEquals(3, manager.nodesMetadata().get(BROKER0).uncommittedOffsets().size());
+
+        ControllerResult<CommitStreamSetObjectResponseData> missingObject = commitRange(
+            BROKER0, BROKER_EPOCH0, 51L, 0L, 40L);
+        assertEquals(Errors.OBJECT_NOT_EXIST.code(), missingObject.response().errorCode());
+        assertTrue(missingObject.records().isEmpty());
+        assertEquals(3, manager.nodesMetadata().get(BROKER0).uncommittedOffsets().size());
+
+        ControllerResult<CommitStreamSetObjectResponseData> successful = commitRange(
+            BROKER0, BROKER_EPOCH0, 52L, 0L, 40L);
+        assertEquals(Errors.NONE.code(), successful.response().errorCode());
+        replay(manager, successful.records());
+        assertEquals(Map.of(STREAM0, new NodeWALUncommittedOffset(STREAM0, 40L, 100L)),
+            Map.copyOf(manager.nodesMetadata().get(BROKER0).uncommittedOffsets()));
+    }
+
+    /**
+     * Given compaction over an active historical range, verify it does not advance logical state
+     * while still cleaning unrelated inactive entries after success.
+     */
+    @Test
+    public void testCompactionDoesNotAdvanceLogicalState() {
+        mockSuccessfulObjectCommits();
+        when(objectControlManager.markDestroyObjects(anyList()))
+            .thenReturn(ControllerResult.of(Collections.emptyList(), true));
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+        manager.replay(new NodeWALUncommittedOffsetsRecord().setNodeId(BROKER0).setEntries(List.of(
+            new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+                .setStreamId(999L).setStartOffset(0L).setEndOffset(50L))));
+        manager.replay(new S3StreamSetObjectRecord().setNodeId(BROKER0).setObjectId(70L)
+            .setOrderId(70L).setDataTimeInMs(1L));
+
+        CommitStreamSetObjectRequestData request = new CommitStreamSetObjectRequestData()
+            .setNodeId(BROKER0)
+            .setNodeEpoch(BROKER_EPOCH0)
+            .setObjectId(71L)
+            .setObjectSize(999L)
+            .setCompactedObjectIds(List.of(70L))
+            .setObjectStreamRanges(List.of(new ObjectStreamRange()
+                .setStreamId(STREAM0).setStartOffset(0L).setEndOffset(40L)));
+        ControllerResult<CommitStreamSetObjectResponseData> result = manager.commitStreamSetObject(request);
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        replay(manager, result.records());
+
+        assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 0L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+        assertNull(manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(999L));
+    }
+
+    /**
      * Given out-of-order stream and range records, verify runtime logical end only advances.
      */
     @Test
@@ -859,9 +1173,14 @@ public class StreamControlManagerTest {
 
     private ControllerResult<CommitStreamSetObjectResponseData> commitRange(long objectId, long startOffset,
         long endOffset) {
+        return commitRange(BROKER0, BROKER_EPOCH0, objectId, startOffset, endOffset);
+    }
+
+    private ControllerResult<CommitStreamSetObjectResponseData> commitRange(int nodeId, long nodeEpoch,
+        long objectId, long startOffset, long endOffset) {
         return manager.commitStreamSetObject(new CommitStreamSetObjectRequestData()
-            .setNodeId(BROKER0)
-            .setNodeEpoch(BROKER_EPOCH0)
+            .setNodeId(nodeId)
+            .setNodeEpoch(nodeEpoch)
             .setObjectId(objectId)
             .setObjectSize(999L)
             .setOrderId(objectId)
@@ -870,6 +1189,28 @@ public class StreamControlManagerTest {
                 .setStreamEpoch(EPOCH0)
                 .setStartOffset(startOffset)
                 .setEndOffset(endOffset))));
+    }
+
+    private ControllerResult<CommitStreamSetObjectResponseData> commitRanges(
+        long objectId, List<ObjectStreamRange> ranges
+    ) {
+        return manager.commitStreamSetObject(new CommitStreamSetObjectRequestData()
+            .setNodeId(BROKER0)
+            .setNodeEpoch(BROKER_EPOCH0)
+            .setObjectId(objectId)
+            .setObjectSize(999L)
+            .setOrderId(objectId)
+            .setObjectStreamRanges(ranges));
+    }
+
+    private void mockSuccessfulObjectCommits() {
+        when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt())).thenAnswer(args -> {
+            long objectId = args.getArgument(0);
+            return ControllerResult.of(List.of(new ApiMessageAndVersion(new S3ObjectRecord()
+                .setObjectId(objectId).setObjectState(S3ObjectState.COMMITTED.toByte()), (short) 0)), Errors.NONE);
+        });
+        when(objectControlManager.markDestroyObjects(anyList(), anyList()))
+            .thenReturn(ControllerResult.of(Collections.emptyList(), true));
     }
 
     private long createStream() {
