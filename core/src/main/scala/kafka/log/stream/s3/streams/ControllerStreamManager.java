@@ -428,8 +428,14 @@ public class ControllerStreamManager implements StreamManager {
                     logger.error("Node epoch expired or not exist: {}, code: {}", request, Errors.forCode(resp.errorCode()));
                     throw Errors.forCode(resp.errorCode()).exception();
                 case STREAM_NOT_EXIST:
-                case STREAM_FENCED:
                 case STREAM_INNER_ERROR:
+                    logger.error("Unexpected error while closing stream: {}, code: {}", request, Errors.forCode(resp.errorCode()));
+                    throw Errors.forCode(resp.errorCode()).exception();
+                case STREAM_FENCED:
+                    if (failoverMode) {
+                        logger.info("Failover close reached terminal fenced state: {}", request);
+                        return ResponseHandleResult.withSuccess(null);
+                    }
                     logger.error("Unexpected error while closing stream: {}, code: {}", request, Errors.forCode(resp.errorCode()));
                     throw Errors.forCode(resp.errorCode()).exception();
                 default:

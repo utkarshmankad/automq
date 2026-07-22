@@ -1286,7 +1286,6 @@ public class StreamControlManager {
                 (short) 0));
         }
 
-        // The getOpeningStreams is invoked when node startup, so we just iterate all streams to get the node opening streams.
         List<StreamMetadata> streamStatusList = this.streamsMetadata.entrySet().stream().filter(entry -> {
             StreamRuntimeMetadata streamMetadata = entry.getValue();
             if (!StreamState.OPENED.equals(streamMetadata.currentState())) {
@@ -1303,11 +1302,23 @@ public class StreamControlManager {
             RangeMetadata rangeMetadata = streamMetadata.ranges().get(streamMetadata.currentRangeIndex());
             return new StreamMetadata()
                 .setStreamId(e.getKey())
-                .setEpoch(streamMetadata.currentEpoch())
+                // AutoMQ inject start
+                .setEpoch(rangeMetadata.epoch())
+                // AutoMQ inject end
                 .setStartOffset(streamMetadata.startOffset())
                 // Fix https://github.com/AutoMQ/automq/issues/1222#issuecomment-2132812938
                 .setEndOffset(Math.max(streamMetadata.endOffset(), streamMetadata.startOffset()));
         }).collect(Collectors.toList());
+
+        // AutoMQ inject start
+        if (featureControlManager.autoMQVersion().isFastPartitionReassignmentSupported()) {
+            Errors historicalResult = appendHistoricalOpeningStreams(nodeId, streamStatusList);
+            if (historicalResult != Errors.NONE) {
+                resp.setErrorCode(historicalResult.code());
+                return ControllerResult.of(Collections.emptyList(), resp);
+            }
+        }
+        // AutoMQ inject end
         // TODO: replace scan with the #getOpeningStreams(nodeId)
         doubleCheckOpeningStreams(streamStatusList, nodeId);
         resp.setStreamMetadataList(streamStatusList);
@@ -1336,13 +1347,25 @@ public class StreamControlManager {
                 streams.add(streamRuntimeMetadata);
             }
         }
+        // AutoMQ inject start
+        Set<Long> openingStreamIds = streams.stream()
+            .map(StreamRuntimeMetadata::streamId)
+            .collect(Collectors.toSet());
+        for (StreamRuntimeMetadata historicalStream : getActiveHistoricalStreams(nodeId)) {
+            if (openingStreamIds.add(historicalStream.streamId())) {
+                streams.add(historicalStream);
+            }
+        }
+        // AutoMQ inject end
         return streams;
     }
 
     public boolean hasOpeningStreams(int nodeId) {
         DeltaList<Long> streamIdList = node2streams.get(nodeId);
         if (streamIdList == null) {
-            return false;
+            // AutoMQ inject start
+            return !getActiveHistoricalStreams(nodeId).isEmpty();
+            // AutoMQ inject end
         }
         AtomicBoolean hasOpeningStreams = new AtomicBoolean(false);
         streamIdList.reverseForEachWithBreak(new Function<Long, Boolean>() {
@@ -1359,8 +1382,70 @@ public class StreamControlManager {
                 return false;
             }
         });
-        return hasOpeningStreams.get();
+        if (hasOpeningStreams.get()) {
+            return true;
+        }
+        // AutoMQ inject start
+        return !getActiveHistoricalStreams(nodeId).isEmpty();
+        // AutoMQ inject end
     }
+
+    // AutoMQ inject start
+    private List<StreamRuntimeMetadata> getActiveHistoricalStreams(int nodeId) {
+        NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
+        if (nodeMetadata == null) {
+            return Collections.emptyList();
+        }
+        List<StreamRuntimeMetadata> activeStreams = new ArrayList<>();
+        for (Long streamId : nodeMetadata.uncommittedOffsets().keySet()) {
+            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(streamId);
+            if (streamMetadata != null && hasActiveWALResponsibility(streamMetadata, nodeId)) {
+                activeStreams.add(streamMetadata);
+            }
+        }
+        return activeStreams;
+    }
+
+    private Errors appendHistoricalOpeningStreams(int nodeId, List<StreamMetadata> streamStatusList) {
+        NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
+        if (nodeMetadata == null) {
+            return Errors.NONE;
+        }
+        Set<Long> returnedStreamIds = streamStatusList.stream()
+            .map(StreamMetadata::streamId)
+            .collect(Collectors.toSet());
+        for (NodeWALUncommittedOffset entry : nodeMetadata.uncommittedOffsets().values()) {
+            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(entry.streamId());
+            if (streamMetadata == null) {
+                continue;
+            }
+            long recoveryStartOffset = Math.max(streamMetadata.startOffset(), entry.startOffset());
+            if (recoveryStartOffset >= entry.endOffset()) {
+                continue;
+            }
+            List<RangeMetadata> matchingRanges = streamMetadata.ranges().values().stream()
+                .filter(range -> range.nodeId() == nodeId)
+                .filter(range -> range.startOffset() <= recoveryStartOffset
+                    && recoveryStartOffset < range.endOffset())
+                .filter(range -> range.endOffset() == entry.endOffset())
+                .collect(Collectors.toList());
+            if (matchingRanges.size() != 1 || !returnedStreamIds.add(entry.streamId())) {
+                log.error("[GetOpeningStreams] historical WAL responsibility has no unique range. "
+                        + "nodeId={}, streamId={}, recoveryStartOffset={}, entryEndOffset={}, matches={}",
+                    nodeId, entry.streamId(), recoveryStartOffset, entry.endOffset(), matchingRanges);
+                streamStatusList.clear();
+                return Errors.STREAM_INNER_ERROR;
+            }
+            RangeMetadata range = matchingRanges.get(0);
+            streamStatusList.add(new StreamMetadata()
+                .setStreamId(entry.streamId())
+                .setEpoch(range.epoch())
+                .setStartOffset(streamMetadata.startOffset())
+                .setEndOffset(recoveryStartOffset));
+        }
+        return Errors.NONE;
+    }
+    // AutoMQ inject end
 
     /**
      * Check whether this node is the owner of this stream.

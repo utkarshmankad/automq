@@ -141,7 +141,12 @@ public class WALRecovery {
             return true;
         }
         if (expectedNextOffset > streamRecordBatch.getBaseOffset()) {
-            // the record has been committed, skip it
+            // Trim offsets are record-batch boundaries in normal operation. If recovery observes
+            // a trim boundary inside a batch, drop the whole batch and continue from its end
+            // rather than splitting it or treating the next batch as discontinuous.
+            if (streamRecordBatch.getLastOffset() > expectedNextOffset) {
+                openingStreamEndOffsets.put(streamId, streamRecordBatch.getLastOffset());
+            }
             streamRecordBatch.release();
             return true;
         }

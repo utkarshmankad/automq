@@ -107,6 +107,7 @@ import io.netty.buffer.Unpooled;
 
 import static com.automq.stream.s3.metadata.ObjectUtils.NOOP_OBJECT_ID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -577,6 +578,159 @@ public class StreamControlManagerTest {
             manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
         assertEquals(100L, manager.streamsMetadata().get(STREAM0).currentRangeMetadata().startOffset());
         assertEquals(100L, manager.streamsMetadata().get(STREAM0).currentRangeMetadata().endOffset());
+    }
+
+    /**
+     * Given a node owns both an opened stream and a trimmed historical interval, verify failover
+     * returns both responsibilities with the historical range epoch and visible recovery start.
+     */
+    @Test
+    public void testGetOpeningStreamsIncludesActiveHistoricalResponsibility() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+        createAndOpenStream(BROKER0, EPOCH0);
+
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+        replay(manager, commitRange(BROKER0, BROKER_EPOCH0, 1L, 0L, 40L).records());
+        replay(manager, manager.trimStream(BROKER1, BROKER_EPOCH0, new TrimStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH1).setNewStartOffset(60L)).records());
+
+        ControllerResult<GetOpeningStreamsResponseData> result = manager.getOpeningStreams(
+            new GetOpeningStreamsRequestData().setNodeId(BROKER0).setNodeEpoch(BROKER_EPOCH0)
+                .setFailoverMode(true));
+
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        Map<Long, GetOpeningStreamsResponseData.StreamMetadata> streams = result.response()
+            .streamMetadataList().stream().collect(Collectors.toMap(
+                GetOpeningStreamsResponseData.StreamMetadata::streamId, metadata -> metadata));
+        assertEquals(2, streams.size());
+        assertEquals(EPOCH0, streams.get(STREAM0).epoch());
+        assertEquals(60L, streams.get(STREAM0).startOffset());
+        assertEquals(60L, streams.get(STREAM0).endOffset());
+        assertEquals(EPOCH0, streams.get(STREAM1).epoch());
+        assertEquals(0L, streams.get(STREAM1).endOffset());
+
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM1).setStreamEpoch(EPOCH0)).records());
+        assertTrue(manager.hasOpeningStreams(BROKER0));
+    }
+
+    /**
+     * Given historical WAL metadata no longer has one matching sealed ownership range, verify
+     * failover reports corruption instead of silently omitting responsibility.
+     */
+    @Test
+    public void testGetOpeningStreamsRejectsMissingHistoricalRange() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        manager.replay(new NodeWALUncommittedOffsetsRecord().setNodeId(BROKER0).setEntries(List.of(
+            new NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset()
+                .setStreamId(STREAM0).setStartOffset(0L).setEndOffset(101L))));
+
+        ControllerResult<GetOpeningStreamsResponseData> result = manager.getOpeningStreams(
+            new GetOpeningStreamsRequestData().setNodeId(BROKER0).setNodeEpoch(BROKER_EPOCH0)
+                .setFailoverMode(true));
+
+        assertEquals(Errors.STREAM_INNER_ERROR.code(), result.response().errorCode());
+        assertTrue(result.response().streamMetadataList().isEmpty());
+        assertTrue(result.records().isEmpty());
+    }
+
+    /**
+     * Given two sealed ranges both match one historical responsibility entry, verify failover
+     * reports ambiguous ownership as metadata corruption.
+     */
+    @Test
+    public void testGetOpeningStreamsRejectsAmbiguousHistoricalRange() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        registerAlwaysSuccessEpoch(BROKER0);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        manager.replay(new RangeRecord()
+            .setStreamId(STREAM0)
+            .setRangeIndex(1)
+            .setEpoch(EPOCH1)
+            .setNodeId(BROKER0)
+            .setStartOffset(0L)
+            .setEndOffset(100L));
+
+        ControllerResult<GetOpeningStreamsResponseData> result = manager.getOpeningStreams(
+            new GetOpeningStreamsRequestData().setNodeId(BROKER0).setNodeEpoch(BROKER_EPOCH0)
+                .setFailoverMode(true));
+
+        assertEquals(Errors.STREAM_INNER_ERROR.code(), result.response().errorCode());
+        assertTrue(result.response().streamMetadataList().isEmpty());
+        assertTrue(result.records().isEmpty());
+    }
+
+    /**
+     * Given failover establishes its node barrier before WAL upload, verify later normal commits
+     * are fenced while failover commits continue advancing historical responsibility.
+     */
+    @Test
+    public void testGetOpeningStreamsFailoverBarrierFencesNormalCommit() {
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+
+        ControllerResult<CommitStreamSetObjectResponseData> beforeBarrier = commitRange(
+            BROKER0, BROKER_EPOCH0, 1L, 0L, 40L);
+        assertEquals(Errors.NONE.code(), beforeBarrier.response().errorCode());
+        replay(manager, beforeBarrier.records());
+
+        ControllerResult<GetOpeningStreamsResponseData> barrier = manager.getOpeningStreams(
+            new GetOpeningStreamsRequestData().setNodeId(BROKER0).setNodeEpoch(BROKER_EPOCH0)
+                .setFailoverMode(true));
+        assertEquals(1, barrier.records().size());
+        assertEquals(1, barrier.response().streamMetadataList().size());
+        assertEquals(40L, barrier.response().streamMetadataList().get(0).endOffset());
+        replay(manager, barrier.records());
+
+        ControllerResult<CommitStreamSetObjectResponseData> normalCommit = commitRange(
+            BROKER0, BROKER_EPOCH0, 2L, 40L, 100L);
+        assertEquals(Errors.NODE_FENCED.code(), normalCommit.response().errorCode());
+        assertTrue(normalCommit.records().isEmpty());
+
+        ControllerResult<CommitStreamSetObjectResponseData> failoverCommit = manager.commitStreamSetObject(
+            new CommitStreamSetObjectRequestData()
+                .setNodeId(BROKER0)
+                .setNodeEpoch(BROKER_EPOCH0)
+                .setFailoverMode(true)
+                .setObjectId(3L)
+                .setOrderId(3L)
+                .setObjectSize(999L)
+                .setObjectStreamRanges(List.of(new ObjectStreamRange()
+                    .setStreamId(STREAM0)
+                    .setStreamEpoch(EPOCH0)
+                    .setStartOffset(40L)
+                    .setEndOffset(100L))));
+        assertEquals(Errors.NONE.code(), failoverCommit.response().errorCode());
+        replay(manager, failoverCommit.records());
+        assertFalse(manager.hasOpeningStreams(BROKER0));
+    }
+
+    /**
+     * Given nodes A and B each own one current range and one crossed historical range, verify
+     * failing over A then B and B then A converges to the same openable state.
+     */
+    @Test
+    public void testCrossedHistoricalOwnershipIsFailoverOrderIndependent() {
+        assertEquals(recoverCrossedOwnership(List.of(BROKER0, BROKER1)),
+            recoverCrossedOwnership(List.of(BROKER1, BROKER0)));
     }
 
     @Test
@@ -2077,6 +2231,112 @@ public class StreamControlManagerTest {
             .setNodeEpoch(-1);
         ControllerResult<GetOpeningStreamsResponseData> result = manager.getOpeningStreams(req);
         replay(manager, result.records());
+    }
+
+    private CrossedRecoveryState recoverCrossedOwnership(List<Integer> failoverOrder) {
+        setUp();
+        when(featureControlManager.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        registerAlwaysSuccessEpoch(BROKER2);
+
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+
+        createAndOpenStream(BROKER1, EPOCH0);
+        replay(manager, manager.closeStream(BROKER1, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM1).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER0, EPOCH1, STREAM1);
+
+        failoverOrder.forEach(this::recoverCrossedNode);
+
+        assertFalse(manager.hasOpeningStreams(BROKER0));
+        assertFalse(manager.hasOpeningStreams(BROKER1));
+        openStream(BROKER2, EPOCH2, STREAM0);
+        openStream(BROKER2, EPOCH2, STREAM1);
+        return new CrossedRecoveryState(
+            List.of(crossedStreamState(STREAM0), crossedStreamState(STREAM1)),
+            List.of(nodeObjectState(BROKER0), nodeObjectState(BROKER1)));
+    }
+
+    private void recoverCrossedNode(int nodeId) {
+        ControllerResult<GetOpeningStreamsResponseData> barrier = manager.getOpeningStreams(
+            new GetOpeningStreamsRequestData().setNodeId(nodeId).setNodeEpoch(BROKER_EPOCH0)
+                .setFailoverMode(true));
+        assertEquals(Errors.NONE.code(), barrier.response().errorCode());
+        assertEquals(2, barrier.response().streamMetadataList().size());
+        replay(manager, barrier.records());
+
+        long historicalStreamId = nodeId == BROKER0 ? STREAM0 : STREAM1;
+        long currentStreamId = nodeId == BROKER0 ? STREAM1 : STREAM0;
+        ControllerResult<CommitStreamSetObjectResponseData> commit = manager.commitStreamSetObject(
+            new CommitStreamSetObjectRequestData()
+                .setNodeId(nodeId)
+                .setNodeEpoch(BROKER_EPOCH0)
+                .setFailoverMode(true)
+                .setObjectId(10L + nodeId)
+                .setOrderId(10L + nodeId)
+                .setObjectSize(999L)
+                .setObjectStreamRanges(List.of(
+                    new ObjectStreamRange().setStreamId(historicalStreamId).setStreamEpoch(EPOCH0)
+                        .setStartOffset(0L).setEndOffset(100L),
+                    new ObjectStreamRange().setStreamId(currentStreamId).setStreamEpoch(EPOCH1)
+                        .setStartOffset(100L).setEndOffset(200L))));
+        assertEquals(Errors.NONE.code(), commit.response().errorCode());
+        replay(manager, commit.records());
+
+        for (GetOpeningStreamsResponseData.StreamMetadata stream : barrier.response().streamMetadataList()) {
+            ControllerResult<CloseStreamResponse> close = manager.closeStream(nodeId, BROKER_EPOCH0,
+                new CloseStreamRequest().setStreamId(stream.streamId()).setStreamEpoch(stream.epoch()));
+            Errors closeError = Errors.forCode(close.response().errorCode());
+            assertTrue(closeError == Errors.NONE || closeError == Errors.STREAM_FENCED);
+            replay(manager, close.records());
+        }
+    }
+
+    private CrossedStreamState crossedStreamState(long streamId) {
+        StreamRuntimeMetadata stream = manager.streamsMetadata().get(streamId);
+        return new CrossedStreamState(streamId, stream.currentState(), stream.currentEpoch(),
+            stream.startOffset(), stream.endOffset(), stream.currentRangeOwner());
+    }
+
+    private CrossedNodeObjectState nodeObjectState(int nodeId) {
+        return new CrossedNodeObjectState(nodeId,
+            manager.nodesMetadata().get(nodeId).streamSetObjects().values().stream()
+                .map(object -> new CrossedObjectState(object.objectId(), object.nodeId(), object.orderId(),
+                    object.offsetRangeList()))
+                .sorted((left, right) -> Long.compare(left.objectId(), right.objectId()))
+                .collect(Collectors.toList()));
+    }
+
+    private record CrossedRecoveryState(
+        List<CrossedStreamState> streams,
+        List<CrossedNodeObjectState> nodes
+    ) {
+    }
+
+    private record CrossedStreamState(
+        long streamId,
+        StreamState state,
+        long epoch,
+        long startOffset,
+        long endOffset,
+        int owner
+    ) {
+    }
+
+    private record CrossedNodeObjectState(int nodeId, List<CrossedObjectState> objects) {
+    }
+
+    private record CrossedObjectState(
+        long objectId,
+        int nodeId,
+        long orderId,
+        List<StreamOffsetRange> ranges
+    ) {
     }
 
     private void replay(StreamControlManager manager, List<ApiMessageAndVersion> records) {
