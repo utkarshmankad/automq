@@ -112,4 +112,11 @@ public final class PartitionHandoffCache {
         }
         return Optional.ofNullable(handoff);
     }
+
+    /**
+     * Discards all process-local hints when the owning broker lifecycle stops.
+     */
+    public synchronized void clear() {
+        cache.invalidateAll();
+    }
 }

@@ -19,6 +19,10 @@
 
 package kafka.log.streamaspect
 
+import com.automq.stream.DefaultRecordBatch
+import com.automq.stream.api.{CreateStreamOptions, FetchResult, OpenStreamOptions, Stream, StreamClient}
+import com.automq.stream.s3.context.FetchContext
+import com.google.common.base.Ticker
 import kafka.log._
 import kafka.server.KafkaConfig
 import kafka.utils.TestUtils
@@ -36,9 +40,13 @@ import org.junit.jupiter.api.{AfterEach, BeforeEach, Tag, Test, Timeout}
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
-import java.util.Collections
+import java.nio.ByteBuffer
+import java.time.Duration
+import java.util.{Collections, Optional}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import java.util.regex.Pattern
-import scala.jdk.CollectionConverters.IterableHasAsScala
+import scala.jdk.CollectionConverters._
 
 // TODO: extends the LocalLogTest
 @Timeout(60)
@@ -229,6 +237,144 @@ class ElasticLogTest {
         assertTrue(metadata.contains(MetaStream.LOG_META_KEY))
         assertTrue(metadata.contains(MetaStream.PARTITION_META_KEY))
         assertTrue(ElasticPartitionMeta.decode(metadata(MetaStream.PARTITION_META_KEY).getValue).getCleanedShutdown)
+    }
+
+    /**
+     * Given only the Controller-open end offset matches a staged handoff, when the target opens, then it consumes the
+     * exact entry after open and restores metadata without ObjectStorage replay.
+     */
+    @Test
+    def testTargetOpenConsumesExactAuthorizedHandoffWithoutObjectStorageReplay(): Unit = {
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = new TargetMetaStream(41L, failFetch = true)
+        val client = new TargetClient(metaStream, controllerEndOffset = Some(7L))
+        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
+        val cache = new PartitionHandoffCache()
+        val exact = partitionHandoff(topicId, targetPartition.partition(), 7L, startOffset = 23L)
+        val wrongEnd = partitionHandoff(topicId, targetPartition.partition(), 6L, startOffset = 99L)
+        assertTrue(cache.putAll(List(exact, wrongEnd).asJava))
+        val checker = new ControllableOpenStreamChecker()
+
+        val openFuture = CompletableFuture.supplyAsync(() =>
+            openExistingLog(client, targetDir, targetPartition, topicId, cache, checker))
+        assertTrue(checker.awaitCheck())
+        assertEquals(0, client.metaOpenCount.get())
+        assertTrue(cache.take(exact.key()).isPresent)
+        assertTrue(cache.putAll(List(exact).asJava))
+        checker.authorize()
+
+        val recovered = openFuture.get(10, TimeUnit.SECONDS)
+        try {
+            assertEquals(23L, recovered.partitionMeta.getStartOffset)
+            assertEquals(1, client.metaOpenCount.get())
+            assertEquals(0, metaStream.fetchCount.get())
+            assertTrue(cache.take(exact.key()).isEmpty)
+            assertTrue(cache.take(wrongEnd.key()).isPresent)
+        } finally {
+            recovered.close()
+        }
+    }
+
+    /**
+     * Given a consumed handoff entry, when the same identity is retried on a fresh target open, then the retry uses
+     * ObjectStorage replay and restores equivalent partition metadata.
+     */
+    @Test
+    def testConsumedHandoffRetryFallsBackToObjectStorageReplay(): Unit = {
+        val topicId = Uuid.randomUuid()
+        val cache = new PartitionHandoffCache()
+        val firstDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val firstPartition = LocalLog.parseTopicPartitionName(firstDir)
+        val firstStream = targetMetaStreamWithObjectStorageMetadata(51L, startOffset = 31L)
+        val firstClient = new TargetClient(firstStream)
+        registerMetaStream(firstClient, firstPartition, topicId, firstStream.streamId())
+        val handoff = partitionHandoff(topicId, firstPartition.partition(), firstStream.nextOffset(), 31L)
+        assertTrue(cache.putAll(List(handoff).asJava))
+
+        val firstRecovered = openExistingLog(firstClient, firstDir, firstPartition, topicId, cache)
+        val handoffMetadata = partitionMetadata(firstRecovered)
+        firstRecovered.close()
+        assertEquals(0, firstStream.fetchCount.get())
+
+        val retryDir = firstDir
+        val retryPartition = firstPartition
+        val retryStream = targetMetaStreamWithObjectStorageMetadata(52L, startOffset = 31L)
+        val retryClient = new TargetClient(retryStream)
+        registerMetaStream(retryClient, retryPartition, topicId, retryStream.streamId())
+
+        val retryRecovered = openExistingLog(retryClient, retryDir, retryPartition, topicId, cache)
+        try {
+            assertEquals(handoffMetadata, partitionMetadata(retryRecovered))
+            assertTrue(retryStream.fetchCount.get() > 0)
+        } finally {
+            retryRecovered.close()
+        }
+    }
+
+    /**
+     * Given a matching handoff fails during apply, when the target opens, then it discards temporary state and restores
+     * the authoritative ObjectStorage metadata before appending new-owner metadata.
+     */
+    @Test
+    def testHandoffReplayFailureFallsBackBeforeNewOwnerMetadataAppend(): Unit = {
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = targetMetaStreamWithObjectStorageMetadata(61L, startOffset = 47L)
+        val client = new TargetClient(metaStream)
+        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
+        val invalidPartition = MetaKeyValue.of(
+            MetaStream.PARTITION_META_KEY, ByteBuffer.wrap(Array[Byte](1, 2, 3)))
+        val invalidHandoff = new PartitionHandoff(topicId, targetPartition.partition(),
+            new MetaStreamHandoff(metaStream.nextOffset(), List(
+                handoffRecord(0L, MetaKeyValue.of("UNKNOWN_FUTURE_KEY", ByteBuffer.wrap(Array[Byte](9)))),
+                handoffRecord(1L, invalidPartition)).asJava))
+        val cache = new PartitionHandoffCache()
+        assertTrue(cache.putAll(List(invalidHandoff).asJava))
+
+        val recovered = openExistingLog(client, targetDir, targetPartition, topicId, cache)
+        try {
+            assertEquals(47L, recovered.partitionMeta.getStartOffset)
+            assertTrue(metaStream.fetchCount.get() > 0)
+            assertEquals(metaStream.seededMetadataAppendCount.get(), metaStream.appendCountAtFirstFetch.get())
+            assertTrue(cache.take(invalidHandoff.key()).isEmpty)
+        } finally {
+            recovered.close()
+        }
+    }
+
+    /**
+     * Given the matching hint is missing, expired, evicted, or lost with target-local cache state, when the target
+     * opens, then every case restores the same authoritative ObjectStorage partition metadata.
+     */
+    @Test
+    def testUnavailableHandoffStatesFallBackToObjectStorageReplay(): Unit = {
+        assertUnavailableHandoffFallsBack(_ => new PartitionHandoffCache())
+        assertUnavailableHandoffFallsBack(handoff => {
+            val ticker = new TestTicker()
+            val cache = new PartitionHandoffCache(1024 * 1024, Duration.ofSeconds(30), ticker)
+            assertTrue(cache.putAll(List(handoff).asJava))
+            ticker.advance(30, TimeUnit.SECONDS)
+            cache
+        })
+        assertUnavailableHandoffFallsBack(handoff => {
+            val replacement = partitionHandoff(
+                Uuid.randomUuid(), handoff.partitionId() + 1, handoff.endOffset(), startOffset = 88L)
+            val cache = new PartitionHandoffCache(
+                handoff.encodedSize().toLong + replacement.encodedSize() - 1,
+                Duration.ofSeconds(30), Ticker.systemTicker())
+            assertTrue(cache.putAll(List(handoff).asJava))
+            assertTrue(cache.putAll(List(replacement).asJava))
+            cache
+        })
+        assertUnavailableHandoffFallsBack(handoff => {
+            val cache = new PartitionHandoffCache()
+            assertTrue(cache.putAll(List(handoff).asJava))
+            new ElasticLogManager(new MemoryClient(), OpenStreamChecker.NOOP, cache).shutdownNow()
+            cache
+        })
     }
 
     @Test
@@ -659,5 +805,164 @@ class ElasticLogTest {
             leaderEpoch = 0,
             openStreamChecker = OpenStreamChecker.NOOP,
         )
+    }
+
+    private def openExistingLog(client: MemoryClient,
+        dir: File,
+        partition: TopicPartition,
+        topicId: Uuid,
+        cache: PartitionHandoffCache,
+        checker: OpenStreamChecker = OpenStreamChecker.NOOP): ElasticLog = {
+        ElasticLog.apply(
+            client,
+            "",
+            dir,
+            LogTestUtils.createLogConfig(),
+            mockTime.scheduler,
+            time = mockTime,
+            topicPartition = partition,
+            logDirFailureChannel = logDirFailureChannel,
+            maxTransactionTimeoutMs = 5 * 60 * 1000,
+            producerStateManagerConfig = producerStateManagerConfig,
+            topicId = Some(topicId),
+            leaderEpoch = 1,
+            openStreamChecker = checker,
+            partitionHandoffCache = cache)
+    }
+
+    private def registerMetaStream(client: MemoryClient,
+        partition: TopicPartition,
+        topicId: Uuid,
+        streamId: Long): Unit = {
+        val value = ByteBuffer.allocate(java.lang.Long.BYTES).putLong(streamId)
+        value.flip()
+        client.kvClient().putKV(com.automq.stream.api.KeyValue.of(
+            ElasticLog.formatStreamKey("", partition, Some(topicId)), value)).join()
+    }
+
+    private def partitionHandoff(topicId: Uuid,
+        partitionId: Int,
+        endOffset: Long,
+        startOffset: Long): PartitionHandoff = {
+        val partitionMeta = new ElasticPartitionMeta(startOffset, startOffset + 1, startOffset + 2)
+        partitionMeta.setCleanedShutdown(true)
+        val records = List(
+            handoffRecord(0L, MetaKeyValue.of(MetaStream.LOG_META_KEY, ElasticLogMeta.encode(new ElasticLogMeta()))),
+            handoffRecord(1L, MetaKeyValue.of(MetaStream.PARTITION_META_KEY, ElasticPartitionMeta.encode(partitionMeta))),
+            handoffRecord(2L, MetaKeyValue.of(MetaStream.LEADER_EPOCH_CHECKPOINT_KEY,
+                ByteBuffer.wrap(new ElasticLeaderEpochCheckpointMeta(0, Collections.emptyList()).encode()))))
+        new PartitionHandoff(topicId, partitionId, new MetaStreamHandoff(endOffset, records.asJava))
+    }
+
+    private def targetMetaStreamWithObjectStorageMetadata(streamId: Long, startOffset: Long): TargetMetaStream = {
+        val stream = new TargetMetaStream(streamId, failFetch = false)
+        val handoff = partitionHandoff(Uuid.ZERO_UUID, 0, 3L, startOffset).metaStreamHandoff()
+        handoff.records().forEach(record => stream.append(new DefaultRecordBatch(
+            1, 0L, Collections.emptyMap(), record.encodedMetaKeyValue())).join())
+        stream.seededMetadataAppendCount.set(stream.appendCount.get())
+        stream
+    }
+
+    private def assertUnavailableHandoffFallsBack(
+        cacheState: PartitionHandoff => PartitionHandoffCache): Unit = {
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = targetMetaStreamWithObjectStorageMetadata(
+            Math.abs(targetDir.hashCode()).toLong + 100L, startOffset = 71L)
+        val client = new TargetClient(metaStream)
+        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
+        val handoff = partitionHandoff(
+            topicId, targetPartition.partition(), metaStream.nextOffset(), startOffset = 71L)
+
+        val recovered = openExistingLog(
+            client, targetDir, targetPartition, topicId, cacheState(handoff))
+        try {
+            assertEquals(71L, recovered.partitionMeta.getStartOffset)
+            assertTrue(metaStream.fetchCount.get() > 0)
+        } finally {
+            recovered.close()
+        }
+    }
+
+    private def handoffRecord(offset: Long, keyValue: MetaKeyValue): MetaStreamHandoffRecord =
+        new MetaStreamHandoffRecord(offset, MetaKeyValue.encode(keyValue))
+
+    private def partitionMetadata(log: ElasticLog): (Long, Long, Long, Boolean) =
+        (log.partitionMeta.getStartOffset, log.partitionMeta.getCleanerOffset,
+            log.partitionMeta.getRecoverOffset, log.partitionMeta.getCleanedShutdown)
+
+    private class TargetMetaStream(streamId: Long, failFetch: Boolean) extends MemoryClient.StreamImpl(streamId) {
+        val fetchCount = new AtomicInteger()
+        val appendCount = new AtomicInteger()
+        val seededMetadataAppendCount = new AtomicInteger()
+        val appendCountAtFirstFetch = new AtomicInteger(-1)
+
+        override def append(context: com.automq.stream.s3.context.AppendContext,
+            recordBatch: com.automq.stream.api.RecordBatch): CompletableFuture[com.automq.stream.api.AppendResult] = {
+            appendCount.incrementAndGet()
+            super.append(context, recordBatch)
+        }
+
+        override def fetch(context: FetchContext,
+            startOffset: Long,
+            endOffset: Long,
+            maxSizeHint: Int): CompletableFuture[FetchResult] = {
+            fetchCount.incrementAndGet()
+            appendCountAtFirstFetch.compareAndSet(-1, appendCount.get())
+            if (failFetch) {
+                CompletableFuture.failedFuture(new IOException("ObjectStorage fetch blocked"))
+            } else {
+                super.fetch(context, startOffset, endOffset, maxSizeHint)
+            }
+        }
+    }
+
+    private class TargetClient(metaStream: TargetMetaStream,
+        controllerEndOffset: Option[Long] = None) extends MemoryClient {
+        val metaOpenCount = new AtomicInteger()
+        private val streamId = new AtomicLong(1000L)
+        private val targetStreamClient = new StreamClient {
+            override def createAndOpenStream(options: CreateStreamOptions): CompletableFuture[Stream] =
+                CompletableFuture.completedFuture(new MemoryClient.StreamImpl(streamId.incrementAndGet()))
+
+            override def openStream(id: Long, options: OpenStreamOptions): CompletableFuture[Stream] = {
+                if (id == metaStream.streamId()) {
+                    metaOpenCount.incrementAndGet()
+                    controllerEndOffset.foreach(metaStream.confirmOffset)
+                    CompletableFuture.completedFuture(metaStream)
+                } else {
+                    CompletableFuture.completedFuture(new MemoryClient.StreamImpl(id))
+                }
+            }
+
+            override def getStream(id: Long): Optional[Stream] = Optional.empty()
+
+            override def shutdown(): Unit = {}
+        }
+
+        override def streamClient(): StreamClient = targetStreamClient
+    }
+
+    private class ControllableOpenStreamChecker extends OpenStreamChecker {
+        private val checkEntered = new CountDownLatch(1)
+        private val authorized = new AtomicBoolean()
+
+        override def check(topicId: Uuid, partition: Int, streamId: Long, epoch: Long): Boolean = {
+            checkEntered.countDown()
+            authorized.get()
+        }
+
+        def awaitCheck(): Boolean = checkEntered.await(10, TimeUnit.SECONDS)
+
+        def authorize(): Unit = authorized.set(true)
+    }
+
+    private class TestTicker extends Ticker {
+        private val nanos = new AtomicLong()
+
+        override def read(): Long = nanos.get()
+
+        def advance(duration: Long, unit: TimeUnit): Unit = nanos.addAndGet(unit.toNanos(duration))
     }
 }

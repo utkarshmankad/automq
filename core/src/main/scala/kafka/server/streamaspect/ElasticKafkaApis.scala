@@ -91,7 +91,7 @@ class ElasticKafkaApis(
 
   private var trafficInterceptor: TrafficInterceptor = new NoopTrafficInterceptor(this, metadataCache)
   // AutoMQ inject start
-  private val stagedPartitionHandoffs = new PartitionHandoffCache()
+  private def stagedPartitionHandoffs = ElasticLogManager.partitionHandoffCache
   // AutoMQ inject end
   private var snapshotAwaitReadySupplier: Supplier[CompletableFuture[Void]] = () => CompletableFuture.completedFuture(null)
   @volatile private var enterpriseFacadeRef: AnyRef = null

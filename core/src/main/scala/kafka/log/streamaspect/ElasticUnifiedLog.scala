@@ -339,6 +339,7 @@ object ElasticUnifiedLog extends Logging {
         client: Client,
         namespace: String,
         openStreamChecker: OpenStreamChecker,
+        partitionHandoffCache: PartitionHandoffCache = ElasticLogManager.partitionHandoffCache,
         snapshotRead: Boolean = false
     ): ElasticUnifiedLog = {
         val topicPartition = UnifiedLog.parseTopicPartitionName(dir)
@@ -352,7 +353,7 @@ object ElasticUnifiedLog extends Logging {
             val localLog = ElasticFailureHandlers.openWithRetry(topicPartition, forceCleanShutdownRecovery =>
                     ElasticLog(client, namespace, dir, config, scheduler, time, topicPartition,
                         partitionLogDirFailureChannel, new ConcurrentHashMap[String, Int](), maxTransactionTimeoutMs,
-                        producerStateManagerConfig, topicId, leaderEpoch, openStreamChecker, snapshotRead,
+                        producerStateManagerConfig, topicId, leaderEpoch, openStreamChecker, partitionHandoffCache, snapshotRead,
                         forceCleanShutdownRecovery),
                 openFailureContext
             )

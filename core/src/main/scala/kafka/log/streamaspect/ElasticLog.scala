@@ -53,6 +53,7 @@ import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 import scala.util.control.Breaks.{break, breakable}
+import scala.util.control.NonFatal
 
 /**
  * An append-only log for storing messages in elastic stream. The log is a sequence of LogSegments, each with a base offset.
@@ -779,6 +780,7 @@ object ElasticLog extends Logging {
         topicId: Option[Uuid],
         leaderEpoch: Long,
         openStreamChecker: OpenStreamChecker,
+        partitionHandoffCache: PartitionHandoffCache = ElasticLogManager.partitionHandoffCache,
         snapshotRead: Boolean = false,
         forceCleanShutdownRecovery: Boolean = false
     ): ElasticLog = {
@@ -830,8 +832,28 @@ object ElasticLog extends Logging {
                 info(s"${logIdent}opened existing meta stream: streamId=$metaStreamId awaitCostMs=${TimeUnit.NANOSECONDS.toMillis(awaitCostMs)} ms")
                 stream
             }
-            // fetch metas(log meta, producer snapshot, partition meta, ...) from meta stream
-            val metaMap = metaStream.replay().asScala
+            // AutoMQ inject start
+            // The opened stream's next offset is the actual handoff end authorized and returned by the Controller.
+            val handoff = if (metaNotExists) {
+                Optional.empty[PartitionHandoff]()
+            } else {
+                partitionHandoffCache.take(new PartitionHandoff.Key(
+                    topicId.get, topicPartition.partition(), metaStream.nextOffset()))
+            }
+            // A handoff is only a get-once replay hint. Any failure discards its temporary state and falls back to the
+            // authoritative ObjectStorage replay before any new-owner metadata is appended.
+            val metaMap = if (handoff.isPresent) {
+                try {
+                    metaStream.replay(handoff.get.metaStreamHandoff()).asScala
+                } catch {
+                    case NonFatal(e) =>
+                        warn(s"${logIdent}failed to replay prepared MetaStream handoff; falling back to ObjectStorage", e)
+                        metaStream.replay().asScala
+                }
+            } else {
+                metaStream.replay().asScala
+            }
+            // AutoMQ inject end
 
             // load meta info for this partition
             val partitionMetaOpt = metaMap.get(MetaStream.PARTITION_META_KEY).map(m => m.asInstanceOf[ElasticPartitionMeta])

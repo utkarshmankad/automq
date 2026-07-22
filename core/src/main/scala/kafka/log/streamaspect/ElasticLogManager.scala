@@ -39,7 +39,9 @@ import java.io.File
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap}
 import scala.jdk.CollectionConverters.ConcurrentMapHasAsScala
 
-class ElasticLogManager(val client: Client, val openStreamChecker: OpenStreamChecker) extends Logging {
+class ElasticLogManager(val client: Client,
+  val openStreamChecker: OpenStreamChecker,
+  val partitionHandoffCache: PartitionHandoffCache = ElasticLogManager.partitionHandoffCache) extends Logging {
   this.logIdent = s"[ElasticLogManager] "
   private val elasticLogs = new ConcurrentHashMap[TopicPartition, ElasticUnifiedLog]()
 
@@ -80,6 +82,7 @@ class ElasticLogManager(val client: Client, val openStreamChecker: OpenStreamChe
       client,
       NAMESPACE,
       openStreamChecker,
+      partitionHandoffCache,
       OpenHint.isSnapshotRead
     )
     if (!snapshotRead) {
@@ -117,6 +120,7 @@ class ElasticLogManager(val client: Client, val openStreamChecker: OpenStreamChe
   }
 
   def shutdownNow(): Unit = {
+    partitionHandoffCache.clear()
     client.shutdown()
   }
 
@@ -128,6 +132,13 @@ object ElasticLogManager {
   var NAMESPACE = ""
   val INIT_FUTURE: CompletableFuture[Void] = new CompletableFuture[Void]()
   private var isEnabled = false
+  @volatile private var currentPartitionHandoffCache = new PartitionHandoffCache()
+
+  /**
+   * Process-local, non-durable handoff hints shared by the broker RPC and log-open paths. Entries are consumed once,
+   * expire through PartitionHandoffCache, and are replaced for every ElasticLogManager lifecycle.
+   */
+  def partitionHandoffCache: PartitionHandoffCache = currentPartitionHandoffCache
 
   def init(config: KafkaConfig, clusterId: String, broker: BrokerServer = null) = {
     NAMESPACE = Constants.DEFAULT_NAMESPACE + clusterId
@@ -145,7 +156,9 @@ object ElasticLogManager {
     } else {
       OpenStreamChecker.NOOP
     }
-    INSTANCE = Some(new ElasticLogManager(ClientFactoryProxy.get(context), openStreamChecker))
+    val handoffCache = new PartitionHandoffCache()
+    currentPartitionHandoffCache = handoffCache
+    INSTANCE = Some(new ElasticLogManager(ClientFactoryProxy.get(context), openStreamChecker, handoffCache))
     INSTANCE.foreach(_.startup())
     ElasticLogSegment.txnCache = new FileCache(config.logDirs.head + "/" + "txnindex-cache", 100 * 1024 * 1024)
     ElasticLogSegment.timeCache = new FileCache(config.logDirs.head + "/" + "timeindex-cache", 100 * 1024 * 1024)

@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
@@ -42,6 +43,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Tag("S3Unit")
 public class MetaStreamTest {
@@ -115,6 +117,52 @@ public class MetaStreamTest {
         assertEquals(2L, handoff.records().get(1).baseOffset());
         assertArrayEquals(bytes(MetaKeyValue.encode(latestA)),
             bytes(handoff.records().get(1).encodedMetaKeyValue()));
+    }
+
+    /**
+     * Given a complete handoff with a known and an unknown key, when replay succeeds, then both values are published
+     * together and the unknown value remains opaque.
+     */
+    @Test
+    public void testHandoffReplayPublishesCompleteTemporaryState() throws Exception {
+        MetaStream metaStream = new MetaStream(new MemoryClient.StreamImpl(1L), scheduler, "test");
+        ElasticPartitionMeta partitionMeta = new ElasticPartitionMeta(11L, 12L, 13L);
+        MetaKeyValue known = MetaKeyValue.of(
+            MetaStream.PARTITION_META_KEY, ElasticPartitionMeta.encode(partitionMeta));
+        MetaKeyValue unknown = MetaKeyValue.of("UNKNOWN_FUTURE_KEY", ByteBuffer.wrap(new byte[] {7, 8}));
+        MetaStreamHandoff handoff = new MetaStreamHandoff(9L, List.of(
+            new MetaStreamHandoffRecord(4L, MetaKeyValue.encode(known)),
+            new MetaStreamHandoffRecord(8L, MetaKeyValue.encode(unknown))));
+
+        Map<String, Object> replayed = metaStream.replay(handoff);
+
+        ElasticPartitionMeta replayedPartition = (ElasticPartitionMeta) replayed.get(MetaStream.PARTITION_META_KEY);
+        assertEquals(11L, replayedPartition.getStartOffset());
+        assertEquals(12L, replayedPartition.getCleanerOffset());
+        assertEquals(13L, replayedPartition.getRecoverOffset());
+        assertArrayEquals(new byte[] {7, 8}, bytes((ByteBuffer) replayed.get("UNKNOWN_FUTURE_KEY")));
+        assertTrue(metaStream.get(MetaStream.PARTITION_META_KEY).isPresent());
+        assertArrayEquals(new byte[] {7, 8}, bytes(metaStream.get("UNKNOWN_FUTURE_KEY").orElseThrow()));
+    }
+
+    /**
+     * Given a handoff whose later known value cannot be applied, when replay fails, then no earlier temporary value is
+     * published to the formal MetaStream state.
+     */
+    @Test
+    public void testFailedHandoffReplayPublishesNoPartialState() {
+        MetaStream metaStream = new MetaStream(new MemoryClient.StreamImpl(1L), scheduler, "test");
+        MetaKeyValue unknown = MetaKeyValue.of("UNKNOWN_FUTURE_KEY", ByteBuffer.wrap(new byte[] {7, 8}));
+        MetaKeyValue invalidPartition = MetaKeyValue.of(
+            MetaStream.PARTITION_META_KEY, ByteBuffer.wrap(new byte[] {1, 2, 3}));
+        MetaStreamHandoff handoff = new MetaStreamHandoff(2L, List.of(
+            new MetaStreamHandoffRecord(0L, MetaKeyValue.encode(unknown)),
+            new MetaStreamHandoffRecord(1L, MetaKeyValue.encode(invalidPartition))));
+
+        assertThrows(RuntimeException.class, () -> metaStream.replay(handoff));
+
+        assertTrue(metaStream.get("UNKNOWN_FUTURE_KEY").isEmpty());
+        assertTrue(metaStream.get(MetaStream.PARTITION_META_KEY).isEmpty());
     }
 
     /**

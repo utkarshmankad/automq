@@ -74,7 +74,7 @@ public class MetaStream implements Stream {
      * key: meta key
      * value: pair of base offset and meta value
      */
-    private final Map<String, MetadataValue> metaCache;
+    private volatile Map<String, MetadataValue> metaCache;
 
     /**
      * trimFuture is used to record a trim task. It may be cancelled and rescheduled.
@@ -362,13 +362,41 @@ public class MetaStream implements Stream {
         return getValidMetaMap();
     }
 
+    /**
+     * Replays a prepared handoff into isolated temporary state and publishes it only after every record can be decoded
+     * and applied. Unknown metadata keys remain available as opaque values.
+     *
+     * @param handoff prepared latest-value MetaStream records
+     * @return decoded metadata from the newly published state
+     */
+    public synchronized Map<String, Object> replay(MetaStreamHandoff handoff) {
+        ensureOpen("replay handoff");
+        Map<String, MetadataValue> temporaryCache = new HashMap<>();
+        for (MetaStreamHandoffRecord record : handoff.records()) {
+            ByteBuffer encoded = record.encodedMetaKeyValue();
+            MetaKeyValue keyValue = MetaKeyValue.decode(encoded.duplicate());
+            MetadataValue metadataValue = new MetadataValue(
+                record.baseOffset(), keyValue.getValue(), encoded);
+            temporaryCache.compute(keyValue.getKey(), (ignored, current) ->
+                current == null || current.offset < record.baseOffset() ? metadataValue : current);
+        }
+        Map<String, Object> metadata = getValidMetaMap(temporaryCache);
+        metaCache = new ConcurrentHashMap<>(temporaryCache);
+        replayDone = true;
+        return metadata;
+    }
+
     public Optional<ByteBuffer> get(String key) {
         return Optional.ofNullable(metaCache.get(key)).map(o -> o.value.slice());
     }
 
     private Map<String, Object> getValidMetaMap() {
+        return getValidMetaMap(metaCache);
+    }
+
+    private Map<String, Object> getValidMetaMap(Map<String, MetadataValue> metadataCache) {
         Map<String, Object> metaMap = new HashMap<>();
-        metaCache.forEach((key, value) -> {
+        metadataCache.forEach((key, value) -> {
             switch (key) {
                 case LOG_META_KEY:
                     metaMap.put(key, ElasticLogMeta.decode(value.value()));
