@@ -25,7 +25,7 @@ import kafka.common.UnexpectedAppendOffsetException
 import kafka.controller.{KafkaController, StateChangeLogger}
 import kafka.log._
 import kafka.log.remote.RemoteLogManager
-import kafka.log.streamaspect.{ElasticLogManager, ElasticUnifiedLog}
+import kafka.log.streamaspect.{ElasticLogManager, ElasticUnifiedLog, GracefulReassignmentCloseContext}
 import kafka.server._
 import kafka.server.checkpoints.OffsetCheckpoints
 import kafka.server.metadata.{KRaftMetadataCache, ZkMetadataCache}
@@ -793,6 +793,17 @@ class Partition(val topicPartition: TopicPartition,
    * 2) The next leader will then open the partition and the related streams.
    */
   def close(): Unit = {
+    // AutoMQ inject start
+    close(Optional.empty())
+    // AutoMQ inject end
+  }
+
+  // AutoMQ inject start
+  /**
+   * Close this partition as a graceful reassignment source with an optional target handoff.
+   */
+  def close(reassignmentContext: Optional[GracefulReassignmentCloseContext]): Unit = {
+    // AutoMQ inject end
     info("Closing partition")
     log match {
       case Some(unifiedLog: ElasticUnifiedLog) =>
@@ -818,7 +829,10 @@ class Partition(val topicPartition: TopicPartition,
       // AutoMQ inject start
       val closeHandle = DataPathMonitor.recordPartitionCloseStarted(topicPartition)
       try {
-        needCloseLog.get.close()
+        needCloseLog.get match {
+          case elasticLog: ElasticUnifiedLog => elasticLog.close(reassignmentContext)
+          case other => other.close()
+        }
       } finally {
         closeHandle.close()
       }

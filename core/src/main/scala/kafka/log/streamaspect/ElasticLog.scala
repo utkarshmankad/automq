@@ -36,7 +36,7 @@ import org.apache.kafka.common.errors.{KafkaStorageException, OffsetOutOfRangeEx
 import org.apache.kafka.common.message.FetchResponseData
 import org.apache.kafka.common.record.MemoryRecords
 import org.apache.kafka.common.utils.{ThreadUtils, Time}
-import org.apache.kafka.common.{KafkaException, TopicPartition, Uuid}
+import org.apache.kafka.common.{KafkaException, Node, TopicPartition, Uuid}
 import org.apache.kafka.metadata.stream.StreamTags
 import org.apache.kafka.server.metrics.KafkaMetricsGroup
 import org.apache.kafka.server.util.Scheduler
@@ -115,6 +115,7 @@ class ElasticLog(val metaStream: MetaStream,
     private val appendAckQueue = new LinkedBlockingQueue[Long]()
     val appendAckThread = APPEND_CALLBACK_EXECUTOR(math.abs(logIdent.hashCode % APPEND_CALLBACK_EXECUTOR.length))
     @volatile private[log] var lastAppendAckFuture: Future[?] = CompletableFuture.completedFuture(null)
+    @volatile private var handoffPrepareFuture: CompletableFuture[java.lang.Boolean] = _
 
     private val readAsyncThread = READ_ASYNC_EXECUTOR(math.abs(logIdent.hashCode % READ_ASYNC_EXECUTOR.length))
     var logStartOffset = _initStartOffset
@@ -506,6 +507,13 @@ class ElasticLog(val metaStream: MetaStream,
      * ref. LocalLog#close
      */
     override private[log] def close(): Unit = {
+        close(Optional.empty())
+    }
+
+    /**
+     * Closes a reassignment source after optionally staging its frozen final metadata on the healthy target.
+     */
+    private[log] def close(reassignmentContext: Optional[GracefulReassignmentCloseContext]): Unit = {
         // AutoMQ inject start
         if (metaStream.isFenced && !metaStream.isClosing) {
             closeStreams().get()
@@ -539,13 +547,64 @@ class ElasticLog(val metaStream: MetaStream,
             }
             runCloseStep(logSegmentManager.persistLogMetaForClose())
             runCloseStep(persistPartitionMeta(closing = true))
-            runCloseStep(closeStreams().get())
+            if (reassignmentContext.isPresent && closeFailure == null) {
+                val context = reassignmentContext.get()
+                try {
+                    val handoff = metaStream.freeze().get()
+                    try {
+                        awaitPrepareOutcome(prepareHandoffOnce(context.target(),
+                            new PartitionHandoff(context.topicId(), topicPartition.partition(), handoff),
+                            context.preparer()))
+                    } catch {
+                        case NonFatal(e) =>
+                            warn(s"${logIdent}failed to prepare optional partition handoff; continuing source close", e)
+                    }
+                } catch {
+                    case e: Throwable =>
+                        closeFailure = e
+                }
+            }
+            if (!reassignmentContext.isPresent || closeFailure == null) {
+                runCloseStep(closeStreams().get())
+            }
             if (closeFailure != null) {
                 throw closeFailure
             }
             // AutoMQ inject end
         }
         info("log closed")
+    }
+
+    private def prepareHandoffOnce(target: Node, handoff: PartitionHandoff,
+        preparer: PartitionHandoffPreparer): CompletableFuture[java.lang.Boolean] = synchronized {
+        if (handoffPrepareFuture == null) {
+            handoffPrepareFuture = try {
+                Option(preparer.prepare(target, handoff))
+                    .getOrElse(CompletableFuture.completedFuture(false))
+            } catch {
+                case NonFatal(e) => CompletableFuture.failedFuture(e)
+            }
+        }
+        handoffPrepareFuture
+    }
+
+    private def awaitPrepareOutcome(future: CompletableFuture[java.lang.Boolean]): Unit = {
+        var interrupted = false
+        try {
+            var completed = false
+            while (!completed) {
+                try {
+                    future.get()
+                    completed = true
+                } catch {
+                    case _: InterruptedException => interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
     }
 
     /**

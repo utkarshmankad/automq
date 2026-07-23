@@ -50,7 +50,7 @@ import java.util.stream.Collectors;
  * state after that target is first used. The supplied scheduler and network sender remain caller-owned and are not
  * closed by this class; callers should discard the sender with its broker lifecycle.
  */
-public final class PartitionHandoffSender {
+public final class PartitionHandoffSender implements PartitionHandoffPreparer {
     public static final int DEFAULT_MAX_REQUEST_BODY_SIZE = 32 * 1024 * 1024;
     public static final long LINGER_MS = 1;
     public static final long DEFAULT_TIMEOUT_MS = 100;
@@ -108,6 +108,7 @@ public final class PartitionHandoffSender {
      * @param handoff frozen partition handoff
      * @return true only when the target acknowledged the whole containing batch
      */
+    @Override
     public CompletableFuture<Boolean> prepare(Node target, PartitionHandoff handoff) {
         if (encodedRequestBodySize(List.of(handoff)) > maximumRequestBodySize) {
             return CompletableFuture.completedFuture(false);

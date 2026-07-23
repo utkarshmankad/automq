@@ -106,6 +106,23 @@ public class S3StreamTest {
     }
 
     /**
+     * Given Controller opens the new owner at the source final append tail, when the target performs its first append,
+     * then the new batch starts exactly at that authorized tail.
+     */
+    @Test
+    public void testFirstTargetAppendStartsAtControllerAuthorizedTail() throws Exception {
+        RecordBatch recordBatch = mock(RecordBatch.class);
+        when(recordBatch.count()).thenReturn(2);
+        when(recordBatch.rawPayload()).thenReturn(ByteBuffer.allocate(1));
+        when(storage.append(any(), any())).thenReturn(CompletableFuture.completedFuture(null));
+
+        long firstTargetBaseOffset = stream.append(recordBatch).get().baseOffset();
+
+        assertEquals(233L, firstTargetBaseOffset);
+        assertEquals(235L, stream.nextOffset());
+    }
+
+    /**
      * Given a V5 stream with a blocked force upload, when close starts, then legacy Controller close waits until
      * the upload completes.
      */

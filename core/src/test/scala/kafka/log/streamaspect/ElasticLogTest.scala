@@ -31,7 +31,7 @@ import org.apache.kafka.common.errors.KafkaStorageException
 import org.apache.kafka.common.message.FetchResponseData
 import org.apache.kafka.common.record.{MemoryRecords, Record, SimpleRecord}
 import org.apache.kafka.common.utils.{Time, Utils}
-import org.apache.kafka.common.{KafkaException, TopicPartition, Uuid}
+import org.apache.kafka.common.{KafkaException, Node, TopicPartition, Uuid}
 import org.apache.kafka.coordinator.transaction.TransactionLogConfigs
 import org.apache.kafka.server.util.{MockTime, Scheduler}
 import org.apache.kafka.storage.internals.log._
@@ -41,10 +41,11 @@ import org.junit.jupiter.api.{AfterEach, BeforeEach, Tag, Test, Timeout}
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
 import java.nio.ByteBuffer
+import java.nio.file.Files
 import java.time.Duration
 import java.util.{Collections, Optional}
 import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import java.util.regex.Pattern
 import scala.jdk.CollectionConverters._
 
@@ -240,6 +241,242 @@ class ElasticLogTest {
     }
 
     /**
+     * Given a V6 source and a healthy target, when prepare remains pending, then the frozen final metadata is offered
+     * before any stream closes and close resumes only after prepare completes.
+     */
+    @Test
+    def testV6SourceWaitsForPrepareBeforeClosingStreams(): Unit = {
+        val client = new CloseTrackingClient
+        val source = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir),
+            config = LogTestUtils.createLogConfig(),
+            client = client)
+        val prepareResult = new CompletableFuture[java.lang.Boolean]()
+        val prepared = new CountDownLatch(1)
+        val captured = new AtomicReference[PartitionHandoff]()
+        val preparer = new PartitionHandoffPreparer {
+            override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] = {
+                captured.set(handoff)
+                assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 0))
+                prepared.countDown()
+                prepareResult
+            }
+        }
+
+        val closeFuture = CompletableFuture.runAsync(() => source.close(Optional.of(
+            new GracefulReassignmentCloseContext(new Node(2, "target", 9092), Uuid.ZERO_UUID, preparer))))
+
+        assertTrue(prepared.await(10, TimeUnit.SECONDS))
+        assertFalse(closeFuture.isDone)
+        assertTrue(captured.get().metaStreamHandoff().records().asScala.exists(record =>
+            MetaKeyValue.decode(record.encodedMetaKeyValue()).getKey == MetaStream.PARTITION_META_KEY))
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 0))
+
+        prepareResult.complete(true)
+        closeFuture.get(10, TimeUnit.SECONDS)
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
+    }
+
+    /**
+     * Given the close worker is interrupted while prepare is pending, source close still waits for the actual prepare
+     * outcome before closing streams and restores the interrupt status afterwards.
+     */
+    @Test
+    def testV6SourceInterruptionDoesNotOverlapPrepareAndClose(): Unit = {
+        val client = new CloseTrackingClient
+        val source = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir),
+            config = LogTestUtils.createLogConfig(),
+            client = client)
+        val prepareResult = new CompletableFuture[java.lang.Boolean]()
+        val prepared = new CountDownLatch(1)
+        val closeThread = new AtomicReference[Thread]()
+        val interruptRestored = new AtomicBoolean()
+        val preparer = new PartitionHandoffPreparer {
+            override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] = {
+                prepared.countDown()
+                prepareResult
+            }
+        }
+        val context = Optional.of(new GracefulReassignmentCloseContext(
+            new Node(2, "target", 9092), Uuid.ZERO_UUID, preparer))
+
+        val closeFuture = CompletableFuture.runAsync(() => {
+            closeThread.set(Thread.currentThread())
+            source.close(context)
+            interruptRestored.set(Thread.interrupted())
+        })
+        assertTrue(prepared.await(10, TimeUnit.SECONDS))
+
+        closeThread.get().interrupt()
+        Thread.sleep(50)
+        assertFalse(closeFuture.isDone)
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 0))
+
+        prepareResult.complete(false)
+        closeFuture.get(10, TimeUnit.SECONDS)
+        assertTrue(interruptRestored.get())
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
+    }
+
+    /**
+     * Given the final metadata append fails, fast close leaves streams open and repeated close cannot bypass the failed
+     * terminal MetaStream mutation. Broker retry or WAL recovery can therefore retain source responsibility safely.
+     */
+    @Test
+    def testV6SourceFinalMetadataFailurePreventsFastClose(): Unit = {
+        val failAppendOnce = new AtomicBoolean()
+        val client = new CloseTrackingClient(failAppendOnce = failAppendOnce)
+        val source = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir),
+            config = LogTestUtils.createLogConfig(),
+            client = client)
+        val attempts = new AtomicInteger()
+        val preparer = new PartitionHandoffPreparer {
+            override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] = {
+                attempts.incrementAndGet()
+                CompletableFuture.completedFuture(true)
+            }
+        }
+        val context = Optional.of(new GracefulReassignmentCloseContext(
+            new Node(2, "target", 9092), Uuid.ZERO_UUID, preparer))
+
+        failAppendOnce.set(true)
+        assertThrows(classOf[Throwable], () => source.close(context))
+        assertEquals(0, attempts.get())
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 0))
+
+        assertThrows(classOf[Throwable], () => source.close(context))
+        assertEquals(0, attempts.get())
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 0))
+    }
+
+    /**
+     * Given a V6 prepare attempt fails, when source close observes the outcome, then the optional hint does not prevent
+     * every source stream from closing.
+     */
+    @Test
+    def testV6SourceClosesAfterPrepareFailure(): Unit = {
+        val client = new CloseTrackingClient
+        val source = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir),
+            config = LogTestUtils.createLogConfig(),
+            client = client)
+        val attempts = new AtomicInteger()
+        val preparer = new PartitionHandoffPreparer {
+            override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] = {
+                attempts.incrementAndGet()
+                CompletableFuture.failedFuture(new IOException("prepare failed"))
+            }
+        }
+
+        source.close(Optional.of(
+            new GracefulReassignmentCloseContext(new Node(2, "target", 9092), Uuid.ZERO_UUID, preparer)))
+
+        assertEquals(1, attempts.get())
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
+    }
+
+    /**
+     * Given prepare was acknowledged and a later stream close fails, when source close is retried, then the same
+     * frozen handoff is not prepared twice and stream close still converges.
+     */
+    @Test
+    def testV6SourceCloseRetryDoesNotRepeatAcknowledgedPrepare(): Unit = {
+        val failCloseOnce = new AtomicBoolean(true)
+        val client = new CloseTrackingClient(failCloseOnce)
+        val source = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir),
+            config = LogTestUtils.createLogConfig(),
+            client = client)
+        val attempts = new AtomicInteger()
+        val preparer = new PartitionHandoffPreparer {
+            override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] = {
+                attempts.incrementAndGet()
+                CompletableFuture.completedFuture(true)
+            }
+        }
+        val context = Optional.of(new GracefulReassignmentCloseContext(
+            new Node(2, "target", 9092), Uuid.ZERO_UUID, preparer))
+
+        assertThrows(classOf[Throwable], () =>
+            source.close(context))
+        source.close(context)
+
+        assertEquals(1, attempts.get())
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() >= 1))
+    }
+
+    /**
+     * Given the finalized version does not enable fast reassignment, when the source closes, then no handoff behavior
+     * is activated and the complete legacy stream close still runs.
+     */
+    @Test
+    def testV5SourceCloseDoesNotPrepareHandoff(): Unit = {
+        val client = new CloseTrackingClient
+        val source = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir),
+            config = LogTestUtils.createLogConfig(),
+            client = client)
+        source.close(Optional.empty())
+
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
+    }
+
+    /**
+     * Given source PUT completion and target GET are both blocked, a direct handoff still lets the authorized target
+     * reach write readiness and append exactly at the source tail.
+     */
+    @Test
+    def testGracefulHandoffConnectsSourceTailToTargetWriteReady(): Unit = {
+        val sourceDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val partition = LocalLog.parseTopicPartitionName(sourceDir)
+        val topicId = Uuid.randomUuid()
+        val blockedPut = new CompletableFuture[Void]()
+        val sourceClient = new CloseTrackingClient(blockedPut = Some(blockedPut))
+        val source = createElasticLogWithActiveSegment(
+            dir = sourceDir,
+            config = LogTestUtils.createLogConfig(),
+            topicPartition = partition,
+            client = sourceClient)
+        appendRecords(List(new SimpleRecord("source-0".getBytes), new SimpleRecord("source-1".getBytes)), source)
+        val sourceTail = source.logEndOffset
+        val cache = new PartitionHandoffCache()
+        val prepared = new AtomicReference[PartitionHandoff]()
+        val preparer = new PartitionHandoffPreparer {
+            override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] = {
+                prepared.set(handoff)
+                CompletableFuture.completedFuture(cache.putAll(List(handoff).asJava))
+            }
+        }
+
+        source.close(Optional.of(new GracefulReassignmentCloseContext(
+            new Node(2, "target", 9092), topicId, preparer)))
+
+        val handoff = prepared.get()
+        assertNotNull(handoff)
+        val targetParent = Files.createTempDirectory(tmpDir.toPath, "handoff-target").toFile
+        val targetDir = new File(targetParent, sourceDir.getName)
+        val targetMetaStream = new TargetMetaStream(source.metaStream.streamId(), failFetch = true)
+        val targetClient = new TargetClient(targetMetaStream,
+            controllerEndOffset = Some(handoff.metaStreamHandoff().endOffset()),
+            remainingEndOffset = Some(sourceTail))
+        registerMetaStream(targetClient, partition, topicId, targetMetaStream.streamId())
+
+        val target = openExistingLog(targetClient, targetDir, partition, topicId, cache)
+        try {
+            assertEquals(0, targetMetaStream.fetchCount.get())
+            assertEquals(sourceTail, target.logEndOffset)
+            appendRecords(List(new SimpleRecord("target-first".getBytes)), target, sourceTail)
+            assertEquals(sourceTail + 1, target.logEndOffset)
+            assertTrue(sourceClient.uploadStarted.get())
+            assertFalse(blockedPut.isDone)
+        } finally {
+            target.close()
+        }
+    }
+
+    /**
      * Given only the Controller-open end offset matches a staged handoff, when the target opens, then it consumes the
      * exact entry after open and restores metadata without ObjectStorage replay.
      */
@@ -272,6 +509,9 @@ class ElasticLogTest {
             assertEquals(0, metaStream.fetchCount.get())
             assertTrue(cache.take(exact.key()).isEmpty)
             assertTrue(cache.take(wrongEnd.key()).isPresent)
+            val initialEndOffset = recovered.logEndOffset
+            appendRecords(List(new SimpleRecord("target-write".getBytes)), recovered, initialEndOffset)
+            assertEquals(initialEndOffset + 1, recovered.logEndOffset)
         } finally {
             recovered.close()
         }
@@ -340,6 +580,70 @@ class ElasticLogTest {
             assertTrue(metaStream.fetchCount.get() > 0)
             assertEquals(metaStream.seededMetadataAppendCount.get(), metaStream.appendCountAtFirstFetch.get())
             assertTrue(cache.take(invalidHandoff.key()).isEmpty)
+        } finally {
+            recovered.close()
+        }
+    }
+
+    /**
+     * Given Controller-authorized MetaStream open fails before cache lookup, when target open is retried, then the
+     * staged hint remains available and the retry reaches write readiness without ObjectStorage replay.
+     */
+    @Test
+    def testMetaStreamOpenFailureRetainsHandoffForRetry(): Unit = {
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = new TargetMetaStream(62L, failFetch = true)
+        val failMetaOpenOnce = new AtomicBoolean(true)
+        val client = new TargetClient(metaStream, failMetaOpenOnce = failMetaOpenOnce)
+        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
+        val handoff = partitionHandoff(topicId, targetPartition.partition(), 0L, startOffset = 53L)
+        val cache = new PartitionHandoffCache()
+        assertTrue(cache.putAll(List(handoff).asJava))
+
+        assertThrows(classOf[Throwable], () =>
+            openExistingLog(client, targetDir, targetPartition, topicId, cache))
+        assertTrue(cache.take(handoff.key()).isPresent)
+        assertTrue(cache.putAll(List(handoff).asJava))
+
+        val recovered = openExistingLog(client, targetDir, targetPartition, topicId, cache)
+        try {
+            assertEquals(53L, recovered.partitionMeta.getStartOffset)
+            assertEquals(0, metaStream.fetchCount.get())
+        } finally {
+            recovered.close()
+        }
+    }
+
+    /**
+     * Given a handoff was consumed but opening a remaining stream fails, when target open is retried, then the
+     * consumed entry is not reused and authoritative ObjectStorage replay restores the partition.
+     */
+    @Test
+    def testRemainingStreamOpenFailureRetriesThroughObjectStorageFallback(): Unit = {
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = targetMetaStreamWithObjectStorageMetadata(63L, startOffset = 59L)
+        val failRemainingCreateOnce = new AtomicBoolean(true)
+        val firstClient = new TargetClient(metaStream, failRemainingCreateOnce = failRemainingCreateOnce)
+        registerMetaStream(firstClient, targetPartition, topicId, metaStream.streamId())
+        val handoff = partitionHandoff(
+            topicId, targetPartition.partition(), metaStream.nextOffset(), startOffset = 59L)
+        val cache = new PartitionHandoffCache()
+        assertTrue(cache.putAll(List(handoff).asJava))
+
+        assertThrows(classOf[Throwable], () =>
+            openExistingLog(firstClient, targetDir, targetPartition, topicId, cache))
+        assertTrue(cache.take(handoff.key()).isEmpty)
+
+        val retryClient = new TargetClient(metaStream)
+        registerMetaStream(retryClient, targetPartition, topicId, metaStream.streamId())
+        val recovered = openExistingLog(retryClient, targetDir, targetPartition, topicId, cache)
+        try {
+            assertEquals(59L, recovered.partitionMeta.getStartOffset)
+            assertTrue(metaStream.fetchCount.get() > 0)
         } finally {
             recovered.close()
         }
@@ -788,10 +1092,11 @@ class ElasticLogTest {
         time: Time = mockTime,
         topicPartition: TopicPartition = topicPartition,
         logDirFailureChannel: LogDirFailureChannel = logDirFailureChannel,
-        clusterId: String = "test_cluster"): ElasticLog = {
+        clusterId: String = "test_cluster",
+        client: MemoryClient = new MemoryClient()): ElasticLog = {
         //        Context.enableTestMode()
         ElasticLog.apply(
-            new MemoryClient(),
+            client,
             "",
             dir,
             config,
@@ -918,21 +1223,90 @@ class ElasticLogTest {
         }
     }
 
+    private class CloseTrackingStream(streamId: Long, failCloseOnce: AtomicBoolean, failAppendOnce: AtomicBoolean,
+        blockedPut: Option[CompletableFuture[Void]], uploadStarted: AtomicBoolean)
+        extends MemoryClient.StreamImpl(streamId) {
+        val closeCount = new AtomicInteger()
+
+        override def append(context: com.automq.stream.s3.context.AppendContext,
+            recordBatch: com.automq.stream.api.RecordBatch): CompletableFuture[com.automq.stream.api.AppendResult] = {
+            if (failAppendOnce.compareAndSet(true, false)) {
+                CompletableFuture.failedFuture(new IOException("metadata append failed"))
+            } else {
+                super.append(context, recordBatch)
+            }
+        }
+
+        override def close(): CompletableFuture[Void] = {
+            closeCount.incrementAndGet()
+            blockedPut.foreach(_ => uploadStarted.set(true))
+            if (failCloseOnce.compareAndSet(true, false)) {
+                CompletableFuture.failedFuture(new IOException("stream close failed"))
+            } else {
+                CompletableFuture.completedFuture(null)
+            }
+        }
+    }
+
+    private class CloseTrackingClient(failCloseOnce: AtomicBoolean = new AtomicBoolean(false),
+        failAppendOnce: AtomicBoolean = new AtomicBoolean(false),
+        blockedPut: Option[CompletableFuture[Void]] = None) extends MemoryClient {
+        val createdStreams = new java.util.concurrent.CopyOnWriteArrayList[CloseTrackingStream]()
+        val uploadStarted = new AtomicBoolean()
+        private val streamId = new AtomicLong()
+        private val trackingStreamClient = new StreamClient {
+            override def createAndOpenStream(options: CreateStreamOptions): CompletableFuture[Stream] = {
+                val stream = new CloseTrackingStream(
+                    streamId.incrementAndGet(), failCloseOnce, failAppendOnce, blockedPut, uploadStarted)
+                createdStreams.add(stream)
+                CompletableFuture.completedFuture(stream)
+            }
+
+            override def openStream(id: Long, options: OpenStreamOptions): CompletableFuture[Stream] = {
+                val stream = new CloseTrackingStream(id, failCloseOnce, failAppendOnce, blockedPut, uploadStarted)
+                createdStreams.add(stream)
+                CompletableFuture.completedFuture(stream)
+            }
+
+            override def getStream(id: Long): Optional[Stream] = Optional.empty()
+
+            override def shutdown(): Unit = {}
+        }
+
+        override def streamClient(): StreamClient = trackingStreamClient
+    }
+
     private class TargetClient(metaStream: TargetMetaStream,
-        controllerEndOffset: Option[Long] = None) extends MemoryClient {
+        controllerEndOffset: Option[Long] = None,
+        failMetaOpenOnce: AtomicBoolean = new AtomicBoolean(false),
+        failRemainingCreateOnce: AtomicBoolean = new AtomicBoolean(false),
+        remainingEndOffset: Option[Long] = None) extends MemoryClient {
         val metaOpenCount = new AtomicInteger()
         private val streamId = new AtomicLong(1000L)
         private val targetStreamClient = new StreamClient {
-            override def createAndOpenStream(options: CreateStreamOptions): CompletableFuture[Stream] =
-                CompletableFuture.completedFuture(new MemoryClient.StreamImpl(streamId.incrementAndGet()))
+            override def createAndOpenStream(options: CreateStreamOptions): CompletableFuture[Stream] = {
+                if (failRemainingCreateOnce.compareAndSet(true, false)) {
+                    CompletableFuture.failedFuture(new IOException("remaining stream open failed"))
+                } else {
+                    val stream = new MemoryClient.StreamImpl(streamId.incrementAndGet())
+                    remainingEndOffset.foreach(stream.confirmOffset)
+                    CompletableFuture.completedFuture(stream)
+                }
+            }
 
             override def openStream(id: Long, options: OpenStreamOptions): CompletableFuture[Stream] = {
                 if (id == metaStream.streamId()) {
                     metaOpenCount.incrementAndGet()
-                    controllerEndOffset.foreach(metaStream.confirmOffset)
-                    CompletableFuture.completedFuture(metaStream)
+                    if (failMetaOpenOnce.compareAndSet(true, false)) {
+                        CompletableFuture.failedFuture(new IOException("MetaStream open failed"))
+                    } else {
+                        controllerEndOffset.foreach(metaStream.confirmOffset)
+                        CompletableFuture.completedFuture(metaStream)
+                    }
                 } else {
-                    CompletableFuture.completedFuture(new MemoryClient.StreamImpl(id))
+                    val stream = new MemoryClient.StreamImpl(id)
+                    remainingEndOffset.foreach(stream.confirmOffset)
+                    CompletableFuture.completedFuture(stream)
                 }
             }
 

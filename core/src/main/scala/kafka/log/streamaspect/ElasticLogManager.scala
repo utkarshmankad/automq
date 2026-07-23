@@ -23,27 +23,37 @@ import com.automq.stream.api.Client
 import com.automq.stream.s3.Constants
 import com.automq.stream.s3.metadata.ObjectUtils
 import kafka.automq.AutoMQConfig
+import kafka.automq.zerozone.AsyncSender
 import kafka.log.UnifiedLog
 import kafka.log.streamaspect.ElasticLogManager.NAMESPACE
 import kafka.log.streamaspect.cache.FileCache
 import kafka.log.streamaspect.client.{ClientFactoryProxy, Context}
 import kafka.server.{BrokerServer, BrokerTopicStats, KafkaConfig}
 import kafka.utils.Logging
-import org.apache.kafka.common.utils.Time
+import org.apache.kafka.common.utils.{LogContext, ThreadUtils, Time}
 import org.apache.kafka.common.{TopicPartition, Uuid}
 import org.apache.kafka.server.util.Scheduler
 import org.apache.kafka.storage.internals.log.{LogConfig, LogDirFailureChannel, LogOffsetsListener, ProducerStateManagerConfig}
 import org.slf4j.LoggerFactory
 
 import java.io.File
-import java.util.concurrent.{CompletableFuture, ConcurrentHashMap}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, Executors, ScheduledExecutorService}
 import scala.jdk.CollectionConverters.ConcurrentMapHasAsScala
 
+/**
+ * Owns the elastic log client and all process-local partition handoff resources for one broker lifecycle.
+ *
+ * The handoff RPC sender and its timeout scheduler are created together during initialization and are closed by
+ * [[shutdownNow]]. Callers must not reuse the manager, preparer, or cache after shutdown.
+ */
 class ElasticLogManager(val client: Client,
   val openStreamChecker: OpenStreamChecker,
-  val partitionHandoffCache: PartitionHandoffCache = ElasticLogManager.partitionHandoffCache) extends Logging {
+  val partitionHandoffCache: PartitionHandoffCache = ElasticLogManager.partitionHandoffCache,
+  private val handoffResources: ElasticLogManager.HandoffResources = ElasticLogManager.HandoffResources.empty)
+  extends Logging {
   this.logIdent = s"[ElasticLogManager] "
   private val elasticLogs = new ConcurrentHashMap[TopicPartition, ElasticUnifiedLog]()
+  val partitionHandoffPreparer: Option[PartitionHandoffPreparer] = handoffResources.preparer
 
   def createLog(dir: File,
     config: LogConfig,
@@ -121,12 +131,26 @@ class ElasticLogManager(val client: Client,
 
   def shutdownNow(): Unit = {
     partitionHandoffCache.clear()
+    handoffResources.close()
     client.shutdown()
   }
 
 }
 
 object ElasticLogManager {
+  /** Lifecycle resources for optional broker-to-broker partition handoff. */
+  final case class HandoffResources(preparer: Option[PartitionHandoffPreparer],
+    networkSender: Option[AsyncSender], scheduler: Option[ScheduledExecutorService]) extends AutoCloseable {
+    override def close(): Unit = {
+      networkSender.foreach(_.close())
+      scheduler.foreach(_.shutdownNow())
+    }
+  }
+
+  object HandoffResources {
+    val empty: HandoffResources = HandoffResources(None, None, None)
+  }
+
   val LOGGER = LoggerFactory.getLogger(ElasticLogManager.getClass)
   var INSTANCE: Option[ElasticLogManager] = None
   var NAMESPACE = ""
@@ -158,7 +182,18 @@ object ElasticLogManager {
     }
     val handoffCache = new PartitionHandoffCache()
     currentPartitionHandoffCache = handoffCache
-    INSTANCE = Some(new ElasticLogManager(ClientFactoryProxy.get(context), openStreamChecker, handoffCache))
+    val handoffResources = if (broker != null) {
+      val networkSender = new AsyncSender.BrokersAsyncSender(
+        config, broker.metrics, "partition_handoff", Time.SYSTEM,
+        "AUTOMQ_PARTITION_HANDOFF", new LogContext())
+      val executor = Executors.newSingleThreadScheduledExecutor(
+        ThreadUtils.createThreadFactory("partition-handoff-scheduler", true))
+      HandoffResources(Some(new PartitionHandoffSender(networkSender, executor)), Some(networkSender), Some(executor))
+    } else {
+      HandoffResources.empty
+    }
+    INSTANCE = Some(new ElasticLogManager(ClientFactoryProxy.get(context), openStreamChecker, handoffCache,
+      handoffResources))
     INSTANCE.foreach(_.startup())
     ElasticLogSegment.txnCache = new FileCache(config.logDirs.head + "/" + "txnindex-cache", 100 * 1024 * 1024)
     ElasticLogSegment.timeCache = new FileCache(config.logDirs.head + "/" + "timeindex-cache", 100 * 1024 * 1024)
