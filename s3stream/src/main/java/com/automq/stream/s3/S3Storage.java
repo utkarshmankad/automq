@@ -470,8 +470,12 @@ public class S3Storage implements Storage {
         @SpanAttribute int maxBytes) {
         LogCache firstCache = context.readOptions().snapshotRead() ? snapshotReadCache : deltaWALCache;
         List<StreamRecordBatch> logCacheRecords = firstCache.get(context, streamId, startOffset, endOffset, maxBytes);
-        if (!logCacheRecords.isEmpty() && logCacheRecords.get(0).getBaseOffset() <= startOffset) {
+        if (isFullLogCacheHit(logCacheRecords, startOffset, endOffset, maxBytes)) {
             return CompletableFuture.completedFuture(new ReadDataBlock(logCacheRecords, CacheAccessType.DELTA_WAL_CACHE_HIT));
+        }
+        if (!logCacheRecords.isEmpty() && logCacheRecords.get(0).getBaseOffset() <= startOffset) {
+            releaseRecords(logCacheRecords);
+            logCacheRecords.clear();
         }
         if (context.readOptions().fastRead()) {
             // fast read fail fast when need read from block cache.
@@ -519,16 +523,37 @@ public class S3Storage implements Storage {
         });
     }
 
-    private void continuousCheck(List<StreamRecordBatch> records) {
-        long expectedStartOffset = -1L;
-        for (StreamRecordBatch record : records) {
-            if (expectedStartOffset == -1L || record.getBaseOffset() == expectedStartOffset) {
-                expectedStartOffset = record.getLastOffset();
-            } else {
-                throw new IllegalArgumentException(String.format("Continuous check failed, expected offset: %d," +
-                    " actual: %d, records: %s", expectedStartOffset, record.getBaseOffset(), records));
-            }
+    private boolean isFullLogCacheHit(List<StreamRecordBatch> records, long startOffset, long endOffset,
+        int maxBytes) {
+        if (records.isEmpty() || records.get(0).getBaseOffset() > startOffset) {
+            return false;
         }
+        long cacheEndOffset = continuousEndOffset(records);
+        if (cacheEndOffset == -1L) {
+            return false;
+        }
+        long size = 0;
+        for (StreamRecordBatch record : records) {
+            size += record.size();
+        }
+        return cacheEndOffset >= endOffset || size >= maxBytes;
+    }
+
+    private void continuousCheck(List<StreamRecordBatch> records) {
+        if (!records.isEmpty() && continuousEndOffset(records) == -1L) {
+            throw new IllegalArgumentException(String.format("Continuous check failed, records: %s", records));
+        }
+    }
+
+    private long continuousEndOffset(List<StreamRecordBatch> records) {
+        long expectedStartOffset = records.isEmpty() ? -1L : records.get(0).getBaseOffset();
+        for (StreamRecordBatch record : records) {
+            if (record.getBaseOffset() != expectedStartOffset) {
+                return -1L;
+            }
+            expectedStartOffset = record.getLastOffset();
+        }
+        return expectedStartOffset;
     }
 
     /**

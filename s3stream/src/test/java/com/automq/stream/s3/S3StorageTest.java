@@ -19,10 +19,12 @@
 
 package com.automq.stream.s3;
 
+import com.automq.stream.api.ReadOptions;
+import com.automq.stream.s3.cache.CacheAccessType;
 import com.automq.stream.s3.cache.LogCache;
 import com.automq.stream.s3.cache.ReadDataBlock;
-import com.automq.stream.s3.cache.blockcache.DefaultObjectReaderFactory;
-import com.automq.stream.s3.cache.blockcache.StreamReaders;
+import com.automq.stream.s3.cache.S3BlockCache;
+import com.automq.stream.s3.context.FetchContext;
 import com.automq.stream.s3.failover.StorageFailureHandler;
 import com.automq.stream.s3.model.StreamRecordBatch;
 import com.automq.stream.s3.objects.CommitStreamSetObjectRequest;
@@ -53,9 +55,12 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static com.automq.stream.s3.TestUtils.random;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -73,11 +78,16 @@ public class S3StorageTest {
     ObjectManager objectManager;
     WriteAheadLog wal;
     ObjectStorage objectStorage;
+    S3BlockCache blockCache;
     S3Storage storage;
     Config config;
 
     private static StreamRecordBatch newRecord(long streamId, long offset) {
-        return StreamRecordBatch.of(streamId, 0, offset, 1, random(1), DefaultByteBufSupplier.INSTANCE);
+        return newRecord(streamId, offset, 1);
+    }
+
+    private static StreamRecordBatch newRecord(long streamId, long offset, int count) {
+        return StreamRecordBatch.of(streamId, 0, offset, count, random(1), DefaultByteBufSupplier.INSTANCE);
     }
 
     @BeforeEach
@@ -88,9 +98,122 @@ public class S3StorageTest {
         streamManager = mock(StreamManager.class);
         wal = spy(new MemoryWriteAheadLog());
         objectStorage = new MemoryObjectStorage();
+        blockCache = mock(S3BlockCache.class);
         storage = new S3Storage(config, wal,
-            streamManager, objectManager, new StreamReaders(config.blockCacheSize(), objectManager, objectStorage,
-            new DefaultObjectReaderFactory(objectStorage)), objectStorage, mock(StorageFailureHandler.class));
+            streamManager, objectManager, blockCache, objectStorage, mock(StorageFailureHandler.class));
+    }
+
+    /**
+     * Given historical object coverage is unavailable, when the requested range is fully present in the target-local
+     * LogCache, then the read completes immediately with continuous records.
+     */
+    @Test
+    public void testCompleteLocalLogCacheHitDoesNotWaitForHistoricalCoverage() throws Exception {
+        CompletableFuture<ReadDataBlock> historicalCoverage = new CompletableFuture<>();
+        Mockito.when(blockCache.read(any(), eq(233L), eq(10L), eq(12L), eq(1024)))
+            .thenReturn(historicalCoverage);
+        storage.append(newRecord(233L, 10L)).get();
+        storage.append(newRecord(233L, 11L)).get();
+
+        CompletableFuture<ReadDataBlock> read = storage.read(233L, 10L, 12L, 1024);
+
+        assertTrue(read.isDone());
+        assertEquals(List.of(10L, 11L), offsets(read.get()));
+    }
+
+    /**
+     * Given only a target-local cache suffix, when the requested prefix lacks object coverage, then the read remains
+     * pending and returns the prefix and suffix exactly once after coverage becomes available.
+     */
+    @Test
+    public void testLogCacheSuffixWaitsForRequestedPrefix() throws Exception {
+        CompletableFuture<ReadDataBlock> historicalCoverage = new CompletableFuture<>();
+        Mockito.when(blockCache.read(any(), eq(233L), eq(10L), eq(11L), eq(1024)))
+            .thenReturn(historicalCoverage);
+        storage.append(newRecord(233L, 11L)).get();
+
+        CompletableFuture<ReadDataBlock> read = storage.read(233L, 10L, 12L, 1024);
+
+        assertFalse(read.isDone());
+        historicalCoverage.complete(new ReadDataBlock(List.of(newRecord(233L, 10L)), CacheAccessType.BLOCK_CACHE_MISS));
+        assertEquals(List.of(10L, 11L), offsets(read.get(1, TimeUnit.SECONDS)));
+    }
+
+    /**
+     * Given a discontinuous LogCache candidate that starts at the requested offset, when object coverage is still
+     * unavailable, then the cache must not skip the hole or complete the read.
+     */
+    @Test
+    public void testDiscontinuousLogCacheResultWaitsForObjectCoverage() throws Exception {
+        CompletableFuture<ReadDataBlock> objectCoverage = new CompletableFuture<>();
+        Mockito.when(blockCache.read(any(), eq(233L), eq(10L), eq(13L), eq(1024)))
+            .thenReturn(objectCoverage);
+        storage.append(newRecord(233L, 10L)).get();
+        storage.append(newRecord(233L, 12L)).get();
+
+        CompletableFuture<ReadDataBlock> read = storage.read(233L, 10L, 13L, 1024);
+
+        assertFalse(read.isDone());
+        objectCoverage.complete(new ReadDataBlock(List.of(
+            newRecord(233L, 10L), newRecord(233L, 11L), newRecord(233L, 12L)), CacheAccessType.BLOCK_CACHE_MISS));
+        assertEquals(List.of(10L, 11L, 12L), offsets(read.get(1, TimeUnit.SECONDS)));
+    }
+
+    /**
+     * Given ordinary and snapshot reads observe the same logical end ahead of object coverage, when coverage becomes
+     * available, then both pending reads converge to the same records rather than an empty result.
+     */
+    @Test
+    public void testOrdinaryAndSnapshotReadsConvergeAfterObjectCoverage() throws Exception {
+        CompletableFuture<ReadDataBlock> ordinaryCoverage = new CompletableFuture<>();
+        CompletableFuture<ReadDataBlock> snapshotCoverage = new CompletableFuture<>();
+        Mockito.when(blockCache.read(any(), eq(233L), eq(10L), eq(12L), eq(1024)))
+            .thenReturn(ordinaryCoverage)
+            .thenReturn(snapshotCoverage);
+        FetchContext snapshotContext = new FetchContext();
+        snapshotContext.setReadOptions(ReadOptions.builder().snapshotRead(true).build());
+
+        CompletableFuture<ReadDataBlock> ordinaryRead = storage.read(233L, 10L, 12L, 1024);
+        CompletableFuture<ReadDataBlock> snapshotRead = storage.read(snapshotContext, 233L, 10L, 12L, 1024);
+
+        assertFalse(ordinaryRead.isDone());
+        assertFalse(snapshotRead.isDone());
+        ordinaryCoverage.complete(coveredRange(233L, 10L, 12L));
+        snapshotCoverage.complete(coveredRange(233L, 10L, 12L));
+        assertEquals(List.of(10L, 11L), offsets(ordinaryRead.get(1, TimeUnit.SECONDS)));
+        assertEquals(List.of(10L, 11L), offsets(snapshotRead.get(1, TimeUnit.SECONDS)));
+    }
+
+    /**
+     * Given the requested trim point is a historical batch boundary and the read crosses into current-owner cache,
+     * when historical coverage arrives, then batch boundaries are preserved without loss, duplication, or a hole.
+     */
+    @Test
+    public void testReadAcrossTrimBatchAndOwnershipBoundary() throws Exception {
+        CompletableFuture<ReadDataBlock> historicalCoverage = new CompletableFuture<>();
+        Mockito.when(blockCache.read(any(), eq(233L), eq(12L), eq(13L), eq(1024)))
+            .thenReturn(historicalCoverage);
+        storage.append(newRecord(233L, 13L, 2)).get();
+
+        CompletableFuture<ReadDataBlock> read = storage.read(233L, 12L, 15L, 1024);
+
+        assertFalse(read.isDone());
+        historicalCoverage.complete(new ReadDataBlock(List.of(newRecord(233L, 12L)),
+            CacheAccessType.BLOCK_CACHE_MISS));
+        ReadDataBlock result = read.get(1, TimeUnit.SECONDS);
+        assertEquals(List.of(12L, 13L), offsets(result));
+        assertEquals(List.of(1, 2), result.getRecords().stream()
+            .map(StreamRecordBatch::getCount).collect(Collectors.toList()));
+    }
+
+    private static ReadDataBlock coveredRange(long streamId, long startOffset, long endOffset) {
+        return new ReadDataBlock(java.util.stream.LongStream.range(startOffset, endOffset)
+            .mapToObj(offset -> newRecord(streamId, offset)).collect(Collectors.toList()),
+            CacheAccessType.BLOCK_CACHE_MISS);
+    }
+
+    private static List<Long> offsets(ReadDataBlock dataBlock) {
+        return dataBlock.getRecords().stream().map(StreamRecordBatch::getBaseOffset).collect(Collectors.toList());
     }
 
     @Test
