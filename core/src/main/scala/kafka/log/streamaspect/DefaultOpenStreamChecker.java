@@ -46,6 +46,20 @@ public class DefaultOpenStreamChecker implements OpenStreamChecker {
         return metadataCache.safeRun(image -> DefaultOpenStreamChecker.check(image, topicId, partition, streamId, epoch, nodeId));
     }
 
+    @Override
+    public boolean isFastReassignmentTarget(Uuid topicId, int partition, long streamId, long epoch) {
+        return metadataCache.safeRun(image -> isFastReassignmentTarget(image, streamId, nodeId));
+    }
+
+    static boolean isFastReassignmentTarget(MetadataImage image, long streamId, int currentNodeId) {
+        if (!image.features().autoMQVersion().isFastPartitionReassignmentSupported()) {
+            return false;
+        }
+        S3StreamMetadataImage stream = image.streamsMetadata().getStreamMetadata(streamId);
+        return stream != null && StreamState.CLOSED.equals(stream.state()) && stream.lastRange() != null
+            && stream.lastRange().nodeId() != currentNodeId;
+    }
+
     public static boolean check(MetadataImage image, Uuid topicId, int partition, long streamId, long epoch, int currentNodeId) throws StreamFencedException {
         // When ABA reassign happens:
         // 1. Assign P0 to broker0 with epoch=0, broker0 opens the partition

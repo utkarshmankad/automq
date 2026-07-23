@@ -12,7 +12,7 @@ import kafka.automq.partition.snapshot.PartitionSnapshotsManager
 import kafka.automq.zerozone.ZeroZoneThreadLocalContext
 import kafka.cluster.Partition
 import kafka.log.remote.RemoteLogManager
-import kafka.log.streamaspect.{ElasticLogManager, GracefulReassignmentCloseContext, OpenHint, PartitionStatusTracker, ReadHint}
+import kafka.log.streamaspect.{ElasticLogManager, ElasticUnifiedLog, GracefulReassignmentCloseContext, OpenHint, PartitionStatusTracker, ReadHint}
 import kafka.log.{LogManager, UnifiedLog}
 import kafka.server.Limiter.Handler
 import kafka.server.QuotaFactory.QuotaManagers
@@ -51,6 +51,7 @@ import scala.collection.{Seq, mutable}
 import scala.compat.java8.OptionConverters
 import scala.compat.java8.OptionConverters.RichOptionalGeneric
 import scala.jdk.CollectionConverters.{CollectionHasAsScala, EnumerationHasAsScala, MapHasAsScala, SetHasAsJava}
+import scala.util.control.NonFatal
 
 object ElasticReplicaManager {
   private val LABEL_FETCH_LIMITER_NAME = AttributeKey.stringKey("limiter_name")
@@ -1203,33 +1204,33 @@ class ElasticReplicaManager(
    */
   private def gracefulReassignmentTarget(tp: TopicPartition, delta: TopicsDelta,
     newImage: MetadataImage): Option[Node] = {
-    if (!newImage.features().autoMQVersion().isFastPartitionReassignmentSupported) {
-      return None
-    }
-    val oldTopic = delta.image().getTopic(tp.topic())
-    val newTopic = newImage.topics().getTopic(tp.topic())
-    if (oldTopic == null || newTopic == null) {
-      return None
-    }
-    val oldPartition = oldTopic.partitions().get(tp.partition())
-    val newPartition = newTopic.partitions().get(tp.partition())
-    val directMove = oldPartition != null &&
-      oldPartition.replicas.sameElements(Array(config.nodeId))
-    val completingMove = oldPartition != null && newPartition != null &&
-      oldPartition.replicas.toSet == Set(config.nodeId, newPartition.leader) &&
-      oldPartition.removingReplicas.sameElements(Array(config.nodeId)) &&
-      oldPartition.addingReplicas.sameElements(Array(newPartition.leader))
-    if (oldPartition == null || newPartition == null ||
-      oldPartition.leader != config.nodeId || (!directMove && !completingMove) ||
-      newPartition.replicas.length != 1 ||
-      newPartition.leader < 0 || newPartition.leader == config.nodeId ||
-      newPartition.replicas(0) != newPartition.leader) {
-      return None
-    }
-    Option(newImage.cluster().broker(newPartition.leader))
+    OptionConverters.toScala(FastReassignmentTransition.classify(tp, delta, newImage))
+      .filter(_.sourceId() == config.nodeId)
+      .flatMap(transition => Option(newImage.cluster().broker(transition.targetId())))
       .filter(registration => !registration.fenced() && !registration.inControlledShutdown())
       .flatMap(registration => OptionConverters.toScala(
         registration.node(config.interBrokerListenerName.value())))
+  }
+
+  /** Returns true only when this broker is the target of a V6 single-replica fast reassignment. */
+  private def isFastReassignmentTarget(tp: TopicPartition, delta: TopicsDelta,
+    newImage: MetadataImage): Boolean =
+    OptionConverters.toScala(FastReassignmentTransition.classify(tp, delta, newImage))
+      .exists(_.targetId() == config.nodeId)
+
+  private def completeFastReassignmentOpen(tp: TopicPartition): Unit = {
+    try {
+      getPartition(tp) match {
+        case HostedPartition.Online(partition) =>
+          partition.localLogOrException match {
+            case log: ElasticUnifiedLog => log.getLocalLog().completeFastReassignmentOpen()
+            case _ => stateChangeLogger.warn(s"Fast reassignment target $tp does not use an ElasticUnifiedLog")
+          }
+        case _ => stateChangeLogger.warn(s"Fast reassignment target $tp is not online at write readiness")
+      }
+    } catch {
+      case NonFatal(e) => stateChangeLogger.warn(s"Unable to emit fast reassignment OPEN for $tp", e)
+    }
   }
 
   /**
@@ -1310,9 +1311,15 @@ class ElasticReplicaManager(
                 partitionOpenOpExecutor.execute(() => {
                   val leader = mutable.Map[TopicPartition, LocalReplicaChanges.PartitionInfo]()
                   leader += (tp -> info)
+                  val fastReassignmentTarget = isFastReassignmentTarget(tp, delta, newImage)
                   try {
                     tracker.opening(info.partition().leaderEpoch)
-                    applyLocalLeadersDelta(leaderChangedPartitions, newImage, delta, lazyOffsetCheckpoints, leader, directoryIds)
+                    if (fastReassignmentTarget) OpenHint.markFastReassignmentTarget()
+                    try {
+                      applyLocalLeadersDelta(leaderChangedPartitions, newImage, delta, lazyOffsetCheckpoints, leader, directoryIds)
+                    } finally {
+                      if (fastReassignmentTarget) OpenHint.clearFastReassignmentTarget()
+                    }
                     tracker.opened()
                     // Apply the delta before elect leader.
                     callback(tp)
@@ -1322,6 +1329,9 @@ class ElasticReplicaManager(
                       alterPartitionManager.tryElectLeader(tp)
                     } else {
                       tracker.leader()
+                      // The context itself is absent for ordinary opens. Completing unconditionally also covers a
+                      // restarted target classified from durable Controller stream ownership rather than an old delta.
+                      completeFastReassignmentOpen(tp)
                     }
                   } catch {
                     case t: Throwable => {

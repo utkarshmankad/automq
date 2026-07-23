@@ -30,7 +30,7 @@ import org.apache.kafka.common.compress.Compression
 import org.apache.kafka.common.errors.KafkaStorageException
 import org.apache.kafka.common.message.FetchResponseData
 import org.apache.kafka.common.record.{MemoryRecords, Record, SimpleRecord}
-import org.apache.kafka.common.utils.{Time, Utils}
+import org.apache.kafka.common.utils.{LogCaptureAppender, Time, Utils}
 import org.apache.kafka.common.{KafkaException, Node, TopicPartition, Uuid}
 import org.apache.kafka.coordinator.transaction.TransactionLogConfigs
 import org.apache.kafka.server.util.{MockTime, Scheduler}
@@ -477,6 +477,183 @@ class ElasticLogTest {
     }
 
     /**
+     * Given a successful source-to-target handoff, stable prepare, close, and open markers expose correlation,
+     * outcomes, and phase durations without asserting a latency threshold.
+     */
+    @Test
+    def testFastReassignmentMarkersExposeStableExternalFields(): Unit = {
+        val appender = LogCaptureAppender.createAndRegister()
+        val sourceDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val partition = LocalLog.parseTopicPartitionName(sourceDir)
+        val topicId = Uuid.randomUuid()
+        val sourceClient = new CloseTrackingClient
+        val source = createElasticLogWithActiveSegment(
+            dir = sourceDir,
+            config = LogTestUtils.createLogConfig(),
+            topicPartition = partition,
+            client = sourceClient)
+        val cache = new PartitionHandoffCache()
+        val prepared = new AtomicReference[PartitionHandoff]()
+        val preparer = new PartitionHandoffPreparer {
+            override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] = {
+                prepared.set(handoff)
+                CompletableFuture.completedFuture(cache.putAll(List(handoff).asJava))
+            }
+        }
+
+        try {
+            source.close(Optional.of(new GracefulReassignmentCloseContext(
+                new Node(2, "target", 9092), topicId, preparer)))
+            val handoff = prepared.get()
+            val targetParent = Files.createTempDirectory(tmpDir.toPath, "marker-target").toFile
+            val targetDir = new File(targetParent, sourceDir.getName)
+            val targetMetaStream = new TargetMetaStream(handoff.metaStreamHandoff().endOffset(), failFetch = true)
+            val targetClient = new TargetClient(targetMetaStream,
+                controllerEndOffset = Some(handoff.metaStreamHandoff().endOffset()))
+            registerMetaStream(targetClient, partition, topicId, targetMetaStream.streamId())
+            val target = openExistingLog(targetClient, targetDir, partition, topicId, cache)
+            target.close()
+
+            val correlation = s"topicId=$topicId partitionId=${partition.partition()} " +
+                s"handoffEndOffset=${handoff.endOffset()}"
+            val messages = appender.getMessages.asScala
+            assertTrue(messages.exists(message => message.contains("FAST_REASSIGNMENT_PREPARE") &&
+                message.contains(correlation) && message.contains("result=success") && message.contains("reason=none") &&
+                message.contains("freezeMs=") && message.contains("lingerPrepareMs=")))
+            assertTrue(messages.exists(message => message.contains("FAST_REASSIGNMENT_CLOSE") &&
+                message.contains(correlation) && message.contains("inflightDrainMs=") &&
+                message.contains("controllerCloseMs=")))
+            assertTrue(messages.exists(message => message.contains("FAST_REASSIGNMENT_OPEN") &&
+                message.contains(correlation) && message.contains("result=handoff") && message.contains("reason=none") &&
+                message.contains("metaStreamOpenMs=") && message.contains("replayMs=") &&
+                message.contains("remainingStreamOpenMs=") && message.contains("totalReadinessMs=")))
+        } finally {
+            appender.close()
+        }
+    }
+
+    /** A normal broker reopen must not be reported as a fast reassignment target cache miss. */
+    @Test
+    def testOrdinaryExistingLogReopenDoesNotEmitFastReassignmentOpen(): Unit = {
+        val appender = LogCaptureAppender.createAndRegister()
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = targetMetaStreamWithObjectStorageMetadata(47L, startOffset = 19L)
+        val client = new TargetClient(metaStream)
+        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
+        val cache = new PartitionHandoffCache()
+        val staged = partitionHandoff(topicId, targetPartition.partition(), metaStream.nextOffset(), startOffset = 99L)
+        assertTrue(cache.putAll(List(staged).asJava))
+
+        val reopened = openExistingLogWithoutReassignment(client, targetDir, targetPartition, topicId,
+            cache)
+        try {
+            assertEquals(19L, reopened.partitionMeta.getStartOffset)
+            assertTrue(metaStream.fetchCount.get() > 0)
+            assertTrue(cache.take(staged.key()).isPresent)
+            assertFalse(appender.getMessages.asScala.exists(_.contains("FAST_REASSIGNMENT_OPEN")))
+        } finally {
+            reopened.close()
+            appender.close()
+        }
+    }
+
+    /** A target OPEN marker is deferred until the broker-level write-ready boundary completes the context. */
+    @Test
+    def testFastReassignmentOpenMarkerIsDeferredUntilWriteReady(): Unit = {
+        val appender = LogCaptureAppender.createAndRegister()
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = targetMetaStreamWithObjectStorageMetadata(48L, startOffset = 20L)
+        val client = new TargetClient(metaStream)
+        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
+
+        val reopened = openExistingLogBeforeWriteReady(client, targetDir, targetPartition, topicId,
+            new PartitionHandoffCache())
+        try {
+            assertFalse(appender.getMessages.asScala.exists(_.contains("FAST_REASSIGNMENT_OPEN")))
+            reopened.completeFastReassignmentOpen()
+            assertTrue(appender.getMessages.asScala.exists(message =>
+                message.contains("FAST_REASSIGNMENT_OPEN") && message.contains(s"topicId=$topicId") &&
+                    message.contains("result=fallback") && message.contains("reason=cache_miss")))
+        } finally {
+            reopened.close()
+            appender.close()
+        }
+    }
+
+    /** Durable Controller stream ownership preserves target-restart fallback classification without an old delta. */
+    @Test
+    def testControllerStreamOwnershipClassifiesRestartedTargetOpen(): Unit = {
+        val appender = LogCaptureAppender.createAndRegister()
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = targetMetaStreamWithObjectStorageMetadata(49L, startOffset = 21L)
+        val client = new TargetClient(metaStream)
+        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
+        val checker = new OpenStreamChecker {
+            override def check(topicId: Uuid, partition: Int, streamId: Long, epoch: Long): Boolean = true
+
+            override def isFastReassignmentTarget(
+                topicId: Uuid, partition: Int, streamId: Long, epoch: Long): Boolean = true
+        }
+
+        val reopened = openExistingLogWithoutReassignment(client, targetDir, targetPartition, topicId,
+            new PartitionHandoffCache(), checker)
+        try {
+            assertFalse(appender.getMessages.asScala.exists(_.contains("FAST_REASSIGNMENT_OPEN")))
+            reopened.completeFastReassignmentOpen()
+            assertTrue(appender.getMessages.asScala.exists(message =>
+                message.contains("FAST_REASSIGNMENT_OPEN") && message.contains(s"topicId=$topicId") &&
+                    message.contains("result=fallback") && message.contains("reason=cache_miss")))
+        } finally {
+            reopened.close()
+            appender.close()
+        }
+    }
+
+    /**
+     * Given prepare returns false or times out, the source marker distinguishes both stable fallback reasons while
+     * preserving the normal close path.
+     */
+    @Test
+    def testPrepareFallbackMarkersExposeFailureAndTimeoutReasons(): Unit = {
+        val appender = LogCaptureAppender.createAndRegister()
+        val topicId = Uuid.randomUuid()
+        val failedSource = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir), config = LogTestUtils.createLogConfig())
+        val timedOutSource = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir), config = LogTestUtils.createLogConfig())
+        val failedPreparer = new PartitionHandoffPreparer {
+            override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] =
+                CompletableFuture.completedFuture(false)
+        }
+        val timedOutPreparer = new ObservablePartitionHandoffPreparer {
+            override def prepareOutcome(target: Node,
+                handoff: PartitionHandoff): CompletableFuture[PartitionHandoffPreparer.PrepareResult] =
+                CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.timeout())
+        }
+
+        try {
+            failedSource.close(Optional.of(new GracefulReassignmentCloseContext(
+                new Node(2, "target", 9092), topicId, failedPreparer)))
+            timedOutSource.close(Optional.of(new GracefulReassignmentCloseContext(
+                new Node(2, "target", 9092), topicId, timedOutPreparer)))
+
+            val prepareMarkers = appender.getMessages.asScala.filter(_.contains("FAST_REASSIGNMENT_PREPARE"))
+            assertTrue(prepareMarkers.exists(message =>
+                message.contains("result=fallback") && message.contains("reason=prepare_failure")))
+            assertTrue(prepareMarkers.exists(message =>
+                message.contains("result=fallback") && message.contains("reason=prepare_timeout")))
+        } finally {
+            appender.close()
+        }
+    }
+
+    /**
      * Given only the Controller-open end offset matches a staged handoff, when the target opens, then it consumes the
      * exact entry after open and restores metadata without ObjectStorage replay.
      */
@@ -559,6 +736,7 @@ class ElasticLogTest {
      */
     @Test
     def testHandoffReplayFailureFallsBackBeforeNewOwnerMetadataAppend(): Unit = {
+        val appender = LogCaptureAppender.createAndRegister()
         val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
         val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
         val topicId = Uuid.randomUuid()
@@ -580,8 +758,42 @@ class ElasticLogTest {
             assertTrue(metaStream.fetchCount.get() > 0)
             assertEquals(metaStream.seededMetadataAppendCount.get(), metaStream.appendCountAtFirstFetch.get())
             assertTrue(cache.take(invalidHandoff.key()).isEmpty)
+            assertTrue(appender.getMessages.asScala.exists(message =>
+                message.contains("FAST_REASSIGNMENT_OPEN") && message.contains(s"topicId=$topicId") &&
+                    message.contains("result=fallback") && message.contains("reason=replay_failure")))
         } finally {
             recovered.close()
+            appender.close()
+        }
+    }
+
+    /**
+     * Given both a cache miss and authoritative ObjectStorage replay failure, the failed open marker distinguishes the
+     * ObjectStorage reason and retains the complete correlation identity.
+     */
+    @Test
+    def testObjectStorageReplayFailureEmitsStableOpenReason(): Unit = {
+        val appender = LogCaptureAppender.createAndRegister()
+        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
+        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
+        val topicId = Uuid.randomUuid()
+        val metaStream = new TargetMetaStream(65L, failFetch = true)
+        metaStream.append(new DefaultRecordBatch(
+            1, 0L, Collections.emptyMap(), ByteBuffer.wrap(Array[Byte](1)))).join()
+        val client = new TargetClient(metaStream)
+        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
+
+        try {
+            assertThrows(classOf[Throwable], () =>
+                openExistingLog(client, targetDir, targetPartition, topicId, new PartitionHandoffCache()))
+            assertTrue(appender.getMessages.asScala.exists(message =>
+                message.contains("FAST_REASSIGNMENT_OPEN") && message.contains(s"topicId=$topicId") &&
+                    message.contains(s"partitionId=${targetPartition.partition()}") &&
+                    message.contains(s"handoffEndOffset=${metaStream.nextOffset()}") &&
+                    message.contains("result=failure") &&
+                    message.contains("reason=object_storage_replay_failure")))
+        } finally {
+            appender.close()
         }
     }
 
@@ -655,30 +867,40 @@ class ElasticLogTest {
      */
     @Test
     def testUnavailableHandoffStatesFallBackToObjectStorageReplay(): Unit = {
-        assertUnavailableHandoffFallsBack(_ => new PartitionHandoffCache())
-        assertUnavailableHandoffFallsBack(handoff => {
-            val ticker = new TestTicker()
-            val cache = new PartitionHandoffCache(1024 * 1024, Duration.ofSeconds(30), ticker)
-            assertTrue(cache.putAll(List(handoff).asJava))
-            ticker.advance(30, TimeUnit.SECONDS)
-            cache
-        })
-        assertUnavailableHandoffFallsBack(handoff => {
-            val replacement = partitionHandoff(
-                Uuid.randomUuid(), handoff.partitionId() + 1, handoff.endOffset(), startOffset = 88L)
-            val cache = new PartitionHandoffCache(
-                handoff.encodedSize().toLong + replacement.encodedSize() - 1,
-                Duration.ofSeconds(30), Ticker.systemTicker())
-            assertTrue(cache.putAll(List(handoff).asJava))
-            assertTrue(cache.putAll(List(replacement).asJava))
-            cache
-        })
-        assertUnavailableHandoffFallsBack(handoff => {
-            val cache = new PartitionHandoffCache()
-            assertTrue(cache.putAll(List(handoff).asJava))
-            new ElasticLogManager(new MemoryClient(), OpenStreamChecker.NOOP, cache).shutdownNow()
-            cache
-        })
+        val appender = LogCaptureAppender.createAndRegister()
+        try {
+            assertUnavailableHandoffFallsBack(_ => new PartitionHandoffCache())
+            assertUnavailableHandoffFallsBack(handoff => {
+                val ticker = new TestTicker()
+                val cache = new PartitionHandoffCache(1024 * 1024, Duration.ofSeconds(30), ticker)
+                assertTrue(cache.putAll(List(handoff).asJava))
+                ticker.advance(30, TimeUnit.SECONDS)
+                cache
+            })
+            assertUnavailableHandoffFallsBack(handoff => {
+                val replacement = partitionHandoff(
+                    Uuid.randomUuid(), handoff.partitionId() + 1, handoff.endOffset(), startOffset = 88L)
+                val cache = new PartitionHandoffCache(
+                    handoff.encodedSize().toLong + replacement.encodedSize() - 1,
+                    Duration.ofSeconds(30), Ticker.systemTicker())
+                assertTrue(cache.putAll(List(handoff).asJava))
+                assertTrue(cache.putAll(List(replacement).asJava))
+                cache
+            })
+            assertUnavailableHandoffFallsBack(handoff => {
+                val cache = new PartitionHandoffCache()
+                assertTrue(cache.putAll(List(handoff).asJava))
+                new ElasticLogManager(new MemoryClient(), OpenStreamChecker.NOOP, cache).shutdownNow()
+                cache
+            })
+
+            val messages = appender.getMessages.asScala.filter(_.contains("FAST_REASSIGNMENT_OPEN"))
+            assertTrue(messages.exists(_.contains("reason=cache_miss")))
+            assertTrue(messages.exists(_.contains("reason=cache_expired")))
+            assertTrue(messages.exists(_.contains("reason=cache_size_evicted")))
+        } finally {
+            appender.close()
+        }
     }
 
     @Test
@@ -1113,6 +1335,31 @@ class ElasticLogTest {
     }
 
     private def openExistingLog(client: MemoryClient,
+        dir: File,
+        partition: TopicPartition,
+        topicId: Uuid,
+        cache: PartitionHandoffCache,
+        checker: OpenStreamChecker = OpenStreamChecker.NOOP): ElasticLog = {
+        val log = openExistingLogBeforeWriteReady(client, dir, partition, topicId, cache, checker)
+        log.completeFastReassignmentOpen()
+        log
+    }
+
+    private def openExistingLogBeforeWriteReady(client: MemoryClient,
+        dir: File,
+        partition: TopicPartition,
+        topicId: Uuid,
+        cache: PartitionHandoffCache,
+        checker: OpenStreamChecker = OpenStreamChecker.NOOP): ElasticLog = {
+        OpenHint.markFastReassignmentTarget()
+        try {
+            openExistingLogWithoutReassignment(client, dir, partition, topicId, cache, checker)
+        } finally {
+            OpenHint.clearFastReassignmentTarget()
+        }
+    }
+
+    private def openExistingLogWithoutReassignment(client: MemoryClient,
         dir: File,
         partition: TopicPartition,
         topicId: Uuid,

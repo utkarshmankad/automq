@@ -100,7 +100,8 @@ class ElasticLog(val metaStream: MetaStream,
     logDirFailureChannel: LogDirFailureChannel,
     val _initStartOffset: Long = 0,
     leaderEpoch: Long,
-    snapshotRead: Boolean = false
+    snapshotRead: Boolean = false,
+    private val fastReassignmentOpenContext: FastReassignmentOpenContext = null
 ) extends LocalLog(__dir, _config, segments, partitionMeta.getRecoverOffset, _nextOffsetMetadata, scheduler, time, topicPartition, logDirFailureChannel) {
 
     import ElasticLog._
@@ -115,10 +116,17 @@ class ElasticLog(val metaStream: MetaStream,
     private val appendAckQueue = new LinkedBlockingQueue[Long]()
     val appendAckThread = APPEND_CALLBACK_EXECUTOR(math.abs(logIdent.hashCode % APPEND_CALLBACK_EXECUTOR.length))
     @volatile private[log] var lastAppendAckFuture: Future[?] = CompletableFuture.completedFuture(null)
-    @volatile private var handoffPrepareFuture: CompletableFuture[java.lang.Boolean] = _
+    @volatile private var handoffPrepareFuture: CompletableFuture[PartitionHandoffPreparer.PrepareResult] = _
 
     private val readAsyncThread = READ_ASYNC_EXECUTOR(math.abs(logIdent.hashCode % READ_ASYNC_EXECUTOR.length))
     var logStartOffset = _initStartOffset
+
+    /** Completes the idempotent fast-target marker when the owning broker partition becomes write-ready. */
+    def completeFastReassignmentOpen(): Unit = {
+        if (fastReassignmentOpenContext != null) {
+            fastReassignmentOpenContext.complete()
+        }
+    }
 
     // persist log meta when lazy stream real create
     streamManager.setListener((_, event) => {
@@ -514,6 +522,14 @@ class ElasticLog(val metaStream: MetaStream,
      * Closes a reassignment source after optionally staging its frozen final metadata on the healthy target.
      */
     private[log] def close(reassignmentContext: Optional[GracefulReassignmentCloseContext]): Unit = {
+        close(reassignmentContext, 0L)
+    }
+
+    /**
+     * Closes a reassignment source and records the already-completed append drain with the remaining close phases.
+     */
+    private[log] def close(reassignmentContext: Optional[GracefulReassignmentCloseContext],
+        inflightDrainNanos: Long): Unit = {
         // AutoMQ inject start
         if (metaStream.isFenced && !metaStream.isClosing) {
             closeStreams().get()
@@ -547,28 +563,58 @@ class ElasticLog(val metaStream: MetaStream,
             }
             runCloseStep(logSegmentManager.persistLogMetaForClose())
             runCloseStep(persistPartitionMeta(closing = true))
+            var handoffEndOffset = -1L
+            var freezeNanos = 0L
+            var prepareNanos = 0L
+            var prepareResult = PartitionHandoffPreparer.PrepareResult.failure()
             if (reassignmentContext.isPresent && closeFailure == null) {
                 val context = reassignmentContext.get()
                 try {
+                    val freezeStartNanos = System.nanoTime()
                     val handoff = metaStream.freeze().get()
+                    freezeNanos = System.nanoTime() - freezeStartNanos
+                    handoffEndOffset = handoff.endOffset()
+                    val partitionHandoff = new PartitionHandoff(
+                        context.topicId(), topicPartition.partition(), handoff)
+                    val prepareStartNanos = System.nanoTime()
                     try {
-                        awaitPrepareOutcome(prepareHandoffOnce(context.target(),
-                            new PartitionHandoff(context.topicId(), topicPartition.partition(), handoff),
-                            context.preparer()))
+                        prepareResult = awaitPrepareOutcome(prepareHandoffOnce(
+                            context.target(), partitionHandoff, context.preparer()))
                     } catch {
                         case NonFatal(e) =>
                             warn(s"${logIdent}failed to prepare optional partition handoff; continuing source close", e)
+                            prepareResult = PartitionHandoffPreparer.PrepareResult.failure()
                     }
+                    prepareNanos = System.nanoTime() - prepareStartNanos
+                    FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.FREEZE, freezeNanos)
+                    FastReassignmentMetrics.recordPhase(
+                        FastReassignmentMetrics.Phase.LINGER_PREPARE, prepareNanos)
+                    FastReassignmentMetrics.recordPrepare(prepareResult, prepareNanos)
+                    FastReassignmentObservability.logPrepare(context.topicId(), topicPartition.partition(),
+                        handoffEndOffset, prepareResult, freezeNanos, prepareNanos)
                 } catch {
                     case e: Throwable =>
                         closeFailure = e
                 }
             }
+            var controllerCloseNanos = 0L
             if (!reassignmentContext.isPresent || closeFailure == null) {
+                val controllerCloseStartNanos = System.nanoTime()
                 runCloseStep(closeStreams().get())
+                controllerCloseNanos = System.nanoTime() - controllerCloseStartNanos
             }
             if (closeFailure != null) {
                 throw closeFailure
+            }
+            if (reassignmentContext.isPresent) {
+                val context = reassignmentContext.get()
+                FastReassignmentMetrics.recordPhase(
+                    FastReassignmentMetrics.Phase.INFLIGHT_DRAIN, inflightDrainNanos)
+                FastReassignmentMetrics.recordPhase(
+                    FastReassignmentMetrics.Phase.CONTROLLER_CLOSE, controllerCloseNanos)
+                FastReassignmentObservability.logClose(context.topicId(), topicPartition.partition(),
+                    handoffEndOffset, prepareResult, inflightDrainNanos, freezeNanos, prepareNanos,
+                    controllerCloseNanos)
             }
             // AutoMQ inject end
         }
@@ -576,11 +622,24 @@ class ElasticLog(val metaStream: MetaStream,
     }
 
     private def prepareHandoffOnce(target: Node, handoff: PartitionHandoff,
-        preparer: PartitionHandoffPreparer): CompletableFuture[java.lang.Boolean] = synchronized {
+        preparer: PartitionHandoffPreparer): CompletableFuture[PartitionHandoffPreparer.PrepareResult] = synchronized {
         if (handoffPrepareFuture == null) {
             handoffPrepareFuture = try {
-                Option(preparer.prepare(target, handoff))
-                    .getOrElse(CompletableFuture.completedFuture(false))
+                preparer match {
+                    case observable: ObservablePartitionHandoffPreparer =>
+                        Option(observable.prepareOutcome(target, handoff))
+                            .getOrElse(CompletableFuture.completedFuture(
+                                PartitionHandoffPreparer.PrepareResult.failure()))
+                    case _ =>
+                        Option(preparer.prepare(target, handoff))
+                            .map(_.thenApply(prepared => if (java.lang.Boolean.TRUE == prepared) {
+                                PartitionHandoffPreparer.PrepareResult.success()
+                            } else {
+                                PartitionHandoffPreparer.PrepareResult.failure()
+                            }))
+                            .getOrElse(CompletableFuture.completedFuture(
+                                PartitionHandoffPreparer.PrepareResult.failure()))
+                }
             } catch {
                 case NonFatal(e) => CompletableFuture.failedFuture(e)
             }
@@ -588,18 +647,21 @@ class ElasticLog(val metaStream: MetaStream,
         handoffPrepareFuture
     }
 
-    private def awaitPrepareOutcome(future: CompletableFuture[java.lang.Boolean]): Unit = {
+    private def awaitPrepareOutcome(future: CompletableFuture[PartitionHandoffPreparer.PrepareResult])
+    : PartitionHandoffPreparer.PrepareResult = {
         var interrupted = false
         try {
             var completed = false
+            var result: PartitionHandoffPreparer.PrepareResult = null
             while (!completed) {
                 try {
-                    future.get()
+                    result = future.get()
                     completed = true
                 } catch {
                     case _: InterruptedException => interrupted = true
                 }
             }
+            result
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt()
@@ -846,6 +908,14 @@ object ElasticLog extends Logging {
         // TODO: better error mark for elastic log
         logDirFailureChannel.clearOfflineLogDirRecord(dir.getPath)
         val logIdent = s"[ElasticLog partition=$topicPartition epoch=$leaderEpoch] "
+        val readinessStartNanos = System.nanoTime()
+        var fastReassignmentTarget = OpenHint.isFastReassignmentTarget
+        var handoffEndOffset = -1L
+        var metaStreamOpenNanos = 0L
+        var replayNanos = 0L
+        var remainingStreamOpenNanos = 0L
+        var openReason = FastReassignmentMetrics.FallbackReason.CACHE_MISS
+        var handoffApplied = false
 
         val key = formatStreamKey(namespace, topicPartition, topicId)
         val value = client.kvClient().getKV(KeyValue.Key.of(key)).get()
@@ -877,6 +947,7 @@ object ElasticLog extends Logging {
                     segments, new LogOffsetMetadata(0), scheduler, time, topicPartition, logDirFailureChannel, 0, leaderEpoch, true)
             }
 
+            val metaStreamOpenStartNanos = System.nanoTime()
             metaStream = if (metaNotExists) {
                 val stream = createMetaStream(client, key, replicationFactor, leaderEpoch, streamTags, logIdent = logIdent)
                 info(s"${logIdent}created a new meta stream: streamId=${stream.streamId()}")
@@ -884,6 +955,8 @@ object ElasticLog extends Logging {
             } else {
                 val metaStreamId = Unpooled.wrappedBuffer(value.get()).readLong()
                 val awaitCostMs = awaitStreamReadyForOpen(openStreamChecker, topicId.get, topicPartition.partition(), metaStreamId, leaderEpoch, logIdent = logIdent)
+                fastReassignmentTarget = fastReassignmentTarget || openStreamChecker.isFastReassignmentTarget(
+                    topicId.get, topicPartition.partition(), metaStreamId, leaderEpoch)
                 // open partition meta stream
                 val stream = client.streamClient().openStream(metaStreamId, OpenStreamOptions.builder().epoch(leaderEpoch).tags(streamTags).build())
                     .thenApply(stream => new MetaStream(stream, META_SCHEDULE_EXECUTOR, logIdent))
@@ -891,26 +964,61 @@ object ElasticLog extends Logging {
                 info(s"${logIdent}opened existing meta stream: streamId=$metaStreamId awaitCostMs=${TimeUnit.NANOSECONDS.toMillis(awaitCostMs)} ms")
                 stream
             }
+            metaStreamOpenNanos = System.nanoTime() - metaStreamOpenStartNanos
             // AutoMQ inject start
             // The opened stream's next offset is the actual handoff end authorized and returned by the Controller.
-            val handoff = if (metaNotExists) {
-                Optional.empty[PartitionHandoff]()
+            handoffEndOffset = metaStream.nextOffset()
+            val takeResult = if (metaNotExists || !fastReassignmentTarget) {
+                null
             } else {
-                partitionHandoffCache.take(new PartitionHandoff.Key(
+                partitionHandoffCache.takeResult(new PartitionHandoff.Key(
                     topicId.get, topicPartition.partition(), metaStream.nextOffset()))
+            }
+            val handoff = if (takeResult == null) Optional.empty[PartitionHandoff]() else takeResult.handoff()
+            if (takeResult != null) {
+                openReason = takeResult.reason()
             }
             // A handoff is only a get-once replay hint. Any failure discards its temporary state and falls back to the
             // authoritative ObjectStorage replay before any new-owner metadata is appended.
-            val metaMap = if (handoff.isPresent) {
-                try {
-                    metaStream.replay(handoff.get.metaStreamHandoff()).asScala
-                } catch {
-                    case NonFatal(e) =>
-                        warn(s"${logIdent}failed to replay prepared MetaStream handoff; falling back to ObjectStorage", e)
+            val replayStartNanos = System.nanoTime()
+            val metaMap = try {
+                if (handoff.isPresent) {
+                    try {
+                        val replayed = metaStream.replay(handoff.get.metaStreamHandoff()).asScala
+                        handoffApplied = true
+                        openReason = FastReassignmentMetrics.FallbackReason.NONE
+                        replayed
+                    } catch {
+                        case NonFatal(e) =>
+                            openReason = FastReassignmentMetrics.FallbackReason.REPLAY_FAILURE
+                            if (fastReassignmentTarget) FastReassignmentMetrics.recordFallback(openReason)
+                            warn(s"${logIdent}failed to replay prepared MetaStream handoff; falling back to ObjectStorage", e)
+                            try {
+                                metaStream.replay().asScala
+                            } catch {
+                                case objectStorageFailure: Throwable =>
+                                    openReason = FastReassignmentMetrics.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE
+                                    if (fastReassignmentTarget) FastReassignmentMetrics.recordFallback(openReason)
+                                    throw objectStorageFailure
+                            }
+                    }
+                } else {
+                    try {
                         metaStream.replay().asScala
+                    } catch {
+                        case objectStorageFailure: Throwable =>
+                            openReason = FastReassignmentMetrics.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE
+                            if (fastReassignmentTarget) FastReassignmentMetrics.recordFallback(openReason)
+                            throw objectStorageFailure
+                    }
                 }
-            } else {
-                metaStream.replay().asScala
+            } finally {
+                replayNanos = System.nanoTime() - replayStartNanos
+                if (!metaNotExists && fastReassignmentTarget) {
+                    FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.META_STREAM_OPEN,
+                        metaStreamOpenNanos)
+                    FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.REPLAY, replayNanos)
+                }
             }
             // AutoMQ inject end
 
@@ -937,7 +1045,9 @@ object ElasticLog extends Logging {
                 maxTransactionTimeoutMs, producerStateManagerConfig, time, snapshotsMap, kv => metaStream.appendProducerSnapshot(kv).thenApply(_ => null))
 
             val logMeta: ElasticLogMeta = metaMap.get(MetaStream.LOG_META_KEY).map(m => m.asInstanceOf[ElasticLogMeta]).getOrElse(new ElasticLogMeta())
+            val remainingStreamOpenStartNanos = System.nanoTime()
             logStreamManager = new ElasticLogStreamManager(logMeta.getStreamMap, client.streamClient(), replicationFactor, leaderEpoch, streamTags, false)
+            remainingStreamOpenNanos = System.nanoTime() - remainingStreamOpenStartNanos
             val streamSliceManager = new ElasticStreamSliceManager(logStreamManager)
 
             val logSegmentManager = new ElasticLogSegmentManager(metaStream, logStreamManager, logIdent)
@@ -978,16 +1088,37 @@ object ElasticLog extends Logging {
                 info(s"${logIdent}last leaderEpoch entry is: $lastEntry")
             }
 
+            val openContext = if (!metaNotExists && fastReassignmentTarget) {
+                new FastReassignmentOpenContext(topicId.get, topicPartition.partition(), handoffEndOffset,
+                    if (handoffApplied) FastReassignmentObservability.OpenResult.HANDOFF
+                    else FastReassignmentObservability.OpenResult.FALLBACK,
+                    openReason, metaStreamOpenNanos, replayNanos,
+                    remainingStreamOpenNanos, readinessStartNanos)
+            } else null
             val elasticLog = new ElasticLog(metaStream, logStreamManager, streamSliceManager, producerStateManager, logSegmentManager, partitionMeta, leaderEpochCheckpointMeta, dir, config,
-                segments, offsets.nextOffsetMetadata, scheduler, time, topicPartition, logDirFailureChannel, offsets.logStartOffset, leaderEpoch)
+                segments, offsets.nextOffsetMetadata, scheduler, time, topicPartition, logDirFailureChannel, offsets.logStartOffset, leaderEpoch,
+                fastReassignmentOpenContext = openContext)
             if (partitionMeta.getCleanedShutdown) {
                 // set cleanedShutdown=false before append, the mark will be set to true when gracefully close.
                 partitionMeta.setCleanedShutdown(false)
                 elasticLog.persistPartitionMeta()
             }
+            if (!metaNotExists && fastReassignmentTarget) {
+                FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.REMAINING_STREAM_OPEN,
+                    remainingStreamOpenNanos)
+            }
             elasticLog
         } catch {
             case e: Throwable =>
+                if (!metaNotExists && fastReassignmentTarget && handoffEndOffset >= 0 &&
+                    openReason == FastReassignmentMetrics.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE) {
+                    val totalReadinessNanos = System.nanoTime() - readinessStartNanos
+                    FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.TOTAL_READINESS,
+                        totalReadinessNanos)
+                    FastReassignmentObservability.logOpen(topicId.get, topicPartition.partition(), handoffEndOffset,
+                        FastReassignmentObservability.OpenResult.FAILURE, openReason, metaStreamOpenNanos, replayNanos, remainingStreamOpenNanos,
+                        totalReadinessNanos)
+                }
                 // We have to close streams here since this log has not been added to currentLogs yet. It will not be handled
                 // by LogDirFailureChannel.
                 CoreUtils.swallow({

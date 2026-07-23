@@ -35,4 +35,53 @@ public interface PartitionHandoffPreparer {
      * @return true only when the target acknowledged staging
      */
     CompletableFuture<Boolean> prepare(Node target, PartitionHandoff handoff);
+
+    /** Stable source-side outcome of the optional prepare attempt. */
+    final class PrepareResult {
+        private static final PrepareResult SUCCESS = new PrepareResult(true, FastReassignmentMetrics.FallbackReason.NONE);
+        private static final PrepareResult FAILURE =
+            new PrepareResult(false, FastReassignmentMetrics.FallbackReason.PREPARE_FAILURE);
+        private static final PrepareResult TIMEOUT =
+            new PrepareResult(false, FastReassignmentMetrics.FallbackReason.PREPARE_TIMEOUT);
+        private static final PrepareResult TOO_LARGE =
+            new PrepareResult(false, FastReassignmentMetrics.FallbackReason.HANDOFF_TOO_LARGE);
+
+        private final boolean prepared;
+        private final FastReassignmentMetrics.FallbackReason fallbackReason;
+
+        private PrepareResult(boolean prepared, FastReassignmentMetrics.FallbackReason fallbackReason) {
+            this.prepared = prepared;
+            this.fallbackReason = fallbackReason;
+        }
+
+        /** Returns the successful prepare outcome. */
+        public static PrepareResult success() {
+            return SUCCESS;
+        }
+
+        /** Returns the generic failed prepare outcome. */
+        public static PrepareResult failure() {
+            return FAILURE;
+        }
+
+        /** Returns the prepare-timeout outcome. */
+        public static PrepareResult timeout() {
+            return TIMEOUT;
+        }
+
+        /** Returns the request-size fallback outcome. */
+        public static PrepareResult tooLarge() {
+            return TOO_LARGE;
+        }
+
+        /** Returns true only when the target acknowledged staging. */
+        public boolean prepared() {
+            return prepared;
+        }
+
+        /** Returns the stable fallback reason, or {@code NONE} on success. */
+        public FastReassignmentMetrics.FallbackReason fallbackReason() {
+            return fallbackReason;
+        }
+    }
 }

@@ -225,9 +225,11 @@ class ElasticUnifiedLog(_logStartOffset: Long,
             flush(true)
         }
         // Avoid holding the UnifiedLog lock while the append callback drains.
+        val inflightDrainStartNanos = System.nanoTime()
         elasticLog.lastAppendAckFuture.get()
+        val inflightDrainNanos = System.nanoTime() - inflightDrainStartNanos
         lock synchronized {
-            elasticLog.close(reassignmentContext)
+            elasticLog.close(reassignmentContext, inflightDrainNanos)
         }
         elasticLog.isMemoryMappedBufferClosed = true
         // Since https://github.com/AutoMQ/automq/pull/2837 , AutoMQ won't create the partition directory when the partition opens

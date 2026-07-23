@@ -33,4 +33,12 @@ public interface OpenStreamChecker {
      */
     boolean check(Uuid topicId, int partition, long streamId, long epoch) throws StreamFencedException;
 
+    /**
+     * Returns whether the authorized open transfers a closed stream from another owner under the fast protocol.
+     * Implementations may derive this from durable Controller metadata so classification survives broker restart.
+     */
+    default boolean isFastReassignmentTarget(Uuid topicId, int partition, long streamId, long epoch) {
+        return false;
+    }
+
 }

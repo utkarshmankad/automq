@@ -72,6 +72,23 @@ public class PartitionHandoffSenderTest {
     }
 
     /**
+     * Given an oversized handoff, the observable prepare contract reports the stable size reason without sending.
+     */
+    @Test
+    public void testOversizedPrepareReportsStableReason() {
+        PartitionHandoff handoff = handoff(0, 32);
+        CapturingNetwork network = new CapturingNetwork();
+        PartitionHandoffSender sender = new PartitionHandoffSender(
+            network, new ManualScheduler(), PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)) - 1, 100);
+
+        PartitionHandoffPreparer.PrepareResult result = sender.prepareOutcome(node(1), handoff).join();
+
+        assertFalse(result.prepared());
+        assertEquals(FastReassignmentMetrics.FallbackReason.HANDOFF_TOO_LARGE, result.fallbackReason());
+        assertEquals(0, network.requests.size());
+    }
+
+    /**
      * Given two handoffs for one target within the fixed linger, the sender emits one size-only batch.
      */
     @Test
@@ -210,6 +227,23 @@ public class PartitionHandoffSenderTest {
         assertEquals(2, network.requests.size());
         network.succeed(1);
         assertTrue(afterRequestSettles.join());
+    }
+
+    /**
+     * Given a target response remains lost through the deadline, the observable prepare contract reports timeout.
+     */
+    @Test
+    public void testResponseLossReportsPrepareTimeout() {
+        ManualScheduler scheduler = new ManualScheduler();
+        PartitionHandoff handoff = handoff(0, 16);
+        PartitionHandoffSender sender = new PartitionHandoffSender(
+            new CapturingNetwork(), scheduler, PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)), 100);
+
+        CompletableFuture<PartitionHandoffPreparer.PrepareResult> result = sender.prepareOutcome(node(1), handoff);
+        scheduler.runNext(100, TimeUnit.MILLISECONDS);
+
+        assertFalse(result.join().prepared());
+        assertEquals(FastReassignmentMetrics.FallbackReason.PREPARE_TIMEOUT, result.join().fallbackReason());
     }
 
     private static Node node(int id) {

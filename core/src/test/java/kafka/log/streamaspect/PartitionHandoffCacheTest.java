@@ -66,7 +66,9 @@ public class PartitionHandoffCacheTest {
 
         ticker.advance(30, TimeUnit.SECONDS);
 
-        assertEquals(Optional.empty(), cache.take(handoff.key()));
+        PartitionHandoffCache.TakeResult result = cache.takeResult(handoff.key());
+        assertEquals(Optional.empty(), result.handoff());
+        assertEquals(FastReassignmentMetrics.FallbackReason.CACHE_EXPIRED, result.reason());
     }
 
     /**
@@ -81,8 +83,22 @@ public class PartitionHandoffCacheTest {
         assertTrue(cache.putAll(List.of(first)));
         assertTrue(cache.putAll(List.of(second)));
 
-        assertEquals(Optional.empty(), cache.take(first.key()));
+        PartitionHandoffCache.TakeResult result = cache.takeResult(first.key());
+        assertEquals(Optional.empty(), result.handoff());
+        assertEquals(FastReassignmentMetrics.FallbackReason.CACHE_SIZE_EVICTED, result.reason());
         assertEquals(Optional.of(second), cache.take(second.key()));
+    }
+
+    /**
+     * Given no matching entry was ever staged, lookup reports a stable ordinary-miss reason.
+     */
+    @Test
+    public void testAbsentEntryReportsCacheMiss() {
+        PartitionHandoff handoff = handoff(0, 10, 8);
+        PartitionHandoffCache.TakeResult result = cache(1024, Ticker.systemTicker()).takeResult(handoff.key());
+
+        assertEquals(Optional.empty(), result.handoff());
+        assertEquals(FastReassignmentMetrics.FallbackReason.CACHE_MISS, result.reason());
     }
 
     /**

@@ -50,7 +50,7 @@ import java.util.stream.Collectors;
  * state after that target is first used. The supplied scheduler and network sender remain caller-owned and are not
  * closed by this class; callers should discard the sender with its broker lifecycle.
  */
-public final class PartitionHandoffSender implements PartitionHandoffPreparer {
+public final class PartitionHandoffSender implements ObservablePartitionHandoffPreparer {
     public static final int DEFAULT_MAX_REQUEST_BODY_SIZE = 32 * 1024 * 1024;
     public static final long LINGER_MS = 1;
     public static final long DEFAULT_TIMEOUT_MS = 100;
@@ -102,16 +102,20 @@ public final class PartitionHandoffSender implements PartitionHandoffPreparer {
     }
 
     /**
-     * Queues one handoff for a target. False means the caller must use its normal ObjectStorage fallback.
+     * Queues one handoff for a target and reports the stable prepare outcome. An unsuccessful result means the caller
+     * must use its normal ObjectStorage fallback.
      *
      * @param target target broker
      * @param handoff frozen partition handoff
-     * @return true only when the target acknowledged the whole containing batch
+     * @return the outcome completed after the target acknowledges, rejects, or times out the whole containing batch
      */
     @Override
-    public CompletableFuture<Boolean> prepare(Node target, PartitionHandoff handoff) {
+    public CompletableFuture<PartitionHandoffPreparer.PrepareResult> prepareOutcome(
+        Node target,
+        PartitionHandoff handoff
+    ) {
         if (encodedRequestBodySize(List.of(handoff)) > maximumRequestBodySize) {
-            return CompletableFuture.completedFuture(false);
+            return CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.tooLarge());
         }
         PendingHandoff pending = new PendingHandoff(handoff);
         targets.computeIfAbsent(target, TargetQueue::new).add(pending);
@@ -157,7 +161,7 @@ public final class PartitionHandoffSender implements PartitionHandoffPreparer {
 
         private synchronized void add(PendingHandoff handoff) {
             if (timedOut != null) {
-                handoff.result.complete(false);
+                handoff.result.complete(PartitionHandoffPreparer.PrepareResult.timeout());
                 return;
             }
             if (pending == null) {
@@ -202,17 +206,19 @@ public final class PartitionHandoffSender implements PartitionHandoffPreparer {
             try {
                 response = requestSender.send(target, builder);
             } catch (RuntimeException exception) {
-                complete(batch, false);
+                complete(batch, PartitionHandoffPreparer.PrepareResult.failure());
                 return;
             }
             if (response == null) {
-                complete(batch, false);
+                complete(batch, PartitionHandoffPreparer.PrepareResult.failure());
                 return;
             }
             batch.timeout = scheduler.schedule(
                 () -> timeout(batch), timeoutMs, TimeUnit.MILLISECONDS);
             response.whenComplete((value, exception) -> complete(batch,
-                exception == null && value != null && value.data().errorCode() == Errors.NONE.code()));
+                exception == null && value != null && value.data().errorCode() == Errors.NONE.code()
+                    ? PartitionHandoffPreparer.PrepareResult.success()
+                    : PartitionHandoffPreparer.PrepareResult.failure()));
         }
 
         private synchronized void timeout(Batch batch) {
@@ -221,17 +227,19 @@ public final class PartitionHandoffSender implements PartitionHandoffPreparer {
             }
             timedOut = batch;
             inflight = null;
-            batch.handoffs.forEach(handoff -> handoff.result.complete(false));
+            batch.handoffs.forEach(handoff -> handoff.result.complete(PartitionHandoffPreparer.PrepareResult.timeout()));
             ready.forEach(readyBatch ->
-                readyBatch.handoffs.forEach(handoff -> handoff.result.complete(false)));
+                readyBatch.handoffs.forEach(handoff ->
+                    handoff.result.complete(PartitionHandoffPreparer.PrepareResult.timeout())));
             ready.clear();
             if (pending != null) {
-                pending.handoffs.forEach(handoff -> handoff.result.complete(false));
+                pending.handoffs.forEach(handoff ->
+                    handoff.result.complete(PartitionHandoffPreparer.PrepareResult.timeout()));
                 pending = null;
             }
         }
 
-        private synchronized void complete(Batch batch, boolean prepared) {
+        private synchronized void complete(Batch batch, PartitionHandoffPreparer.PrepareResult result) {
             if (inflight != batch) {
                 if (timedOut == batch) {
                     timedOut = null;
@@ -242,7 +250,7 @@ public final class PartitionHandoffSender implements PartitionHandoffPreparer {
             if (batch.timeout != null) {
                 batch.timeout.cancel(false);
             }
-            batch.handoffs.forEach(handoff -> handoff.result.complete(prepared));
+            batch.handoffs.forEach(handoff -> handoff.result.complete(result));
             sendNext();
         }
     }
@@ -278,7 +286,7 @@ public final class PartitionHandoffSender implements PartitionHandoffPreparer {
 
     private static final class PendingHandoff {
         private final PartitionHandoff handoff;
-        private final CompletableFuture<Boolean> result = new CompletableFuture<>();
+        private final CompletableFuture<PartitionHandoffPreparer.PrepareResult> result = new CompletableFuture<>();
 
         private PendingHandoff(PartitionHandoff handoff) {
             this.handoff = handoff;
