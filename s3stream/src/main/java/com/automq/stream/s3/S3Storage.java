@@ -92,8 +92,14 @@ import io.opentelemetry.instrumentation.annotations.SpanAttribute;
 import io.opentelemetry.instrumentation.annotations.WithSpan;
 
 import static com.automq.stream.s3.ByteBufAlloc.ENCODE_RECORD;
-import static com.automq.stream.utils.FutureUtil.suppress;
 
+/**
+ * Owns the broker-local WAL, upload pipeline, and read caches for shared stream storage.
+ *
+ * <p>Shutdown establishes the append admission boundary, drains every append accepted before that boundary through
+ * object commit and WAL trim, and only then closes the WAL and executors. Concurrent shutdown callers observe the
+ * same completion or failure, and a drain failure leaves the WAL open for recovery.
+ */
 public class S3Storage implements Storage {
     private static final Logger LOGGER = LoggerFactory.getLogger(S3Storage.class);
     private static final Metrics.LongGaugeBundle.LongGauge DELTA_WAL_CACHE_SIZE = Metrics.instance()
@@ -165,7 +171,7 @@ public class S3Storage implements Storage {
      * @see #forceUpload
      */
     private final FutureTicker forceUploadTicker = new FutureTicker(100, TimeUnit.MILLISECONDS, backgroundExecutor);
-    private final Queue<WalWriteRequest> backoffRecords = new LinkedBlockingQueue<>();
+    private final BlockingQueue<WalWriteRequest> backoffRecords = new LinkedBlockingQueue<>();
     private final ScheduledFuture<?> drainBackoffTask;
     protected final StreamManager streamManager;
     protected final ObjectManager objectManager;
@@ -185,6 +191,10 @@ public class S3Storage implements Storage {
     private volatile double maxDataWriteRate = 0.0;
 
     private final AtomicLong pendingUploadBytes = new AtomicLong(0L);
+    private final Object lifecycleLock = new Object();
+    private boolean shutdownStarted = false;
+    private final CompletableFuture<Void> shutdownFuture = new CompletableFuture<>();
+    private final List<CompletableFuture<Void>> pendingAppends = new CopyOnWriteArrayList<>();
 
     @SuppressWarnings("this-escape")
     public S3Storage(Config config, WriteAheadLog deltaWAL, StreamManager streamManager, ObjectManager objectManager,
@@ -311,25 +321,64 @@ public class S3Storage implements Storage {
         ).get();
     }
 
+    /**
+     * Rejects new appends and drains accepted WAL work without a storage-local timeout.
+     *
+     * <p>The first caller owns teardown. Concurrent callers wait for its result. If append drain, object upload,
+     * object commit, or WAL trim fails, teardown fails before closing the WAL so a later broker recovery can replay
+     * the preserved input.
+     */
     @Override
     public void shutdown() {
-        drainBackoffTask.cancel(false);
-        for (WalWriteRequest request : backoffRecords) {
-            request.cf.completeExceptionally(new IOException("S3Storage is shutdown"));
+        boolean shutdownOwner;
+        synchronized (lifecycleLock) {
+            shutdownOwner = !shutdownStarted;
+            shutdownStarted = true;
         }
-        suppress(() -> delayTrim.close(), LOGGER);
-        deltaWAL.shutdownGracefully();
-        backgroundExecutor.shutdown();
+        if (!shutdownOwner) {
+            shutdownFuture.join();
+            return;
+        }
         try {
-            if (!backgroundExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
-                LOGGER.warn("await backgroundExecutor timeout 10s");
+            drainBackoffTask.cancel(false);
+            while (!backoffRecords.isEmpty()) {
+                forceUpload().join();
+                delayTrim.flush();
+                WalWriteRequest request = backoffRecords.peek();
+                if (request != null && !append0(request.context, request, true)) {
+                    backoffRecords.poll();
+                }
             }
-        } catch (InterruptedException e) {
+            CompletableFuture.allOf(pendingAppends.toArray(new CompletableFuture[0])).join();
+            forceUpload().join();
+            delayTrim.close();
+            deltaWAL.shutdownGracefully();
+
+            uploadWALExecutor.shutdown();
+            awaitTermination(uploadWALExecutor);
             backgroundExecutor.shutdownNow();
-            LOGGER.warn("await backgroundExecutor close fail", e);
+            awaitTermination(backgroundExecutor);
+            for (EventLoop executor : callbackExecutors) {
+                executor.shutdownGracefully().join();
+            }
+            shutdownFuture.complete(null);
+        } catch (RuntimeException | Error ex) {
+            shutdownFuture.completeExceptionally(ex);
+            throw ex;
         }
-        for (EventLoop executor : callbackExecutors) {
-            executor.shutdownGracefully();
+    }
+
+    private static void awaitTermination(ExecutorService executor) {
+        boolean interrupted = false;
+        while (!executor.isTerminated()) {
+            try {
+                executor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException ex) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -339,8 +388,16 @@ public class S3Storage implements Storage {
         final long startTime = System.nanoTime();
         CompletableFuture<Void> cf = new CompletableFuture<>();
         WalWriteRequest writeRequest = new WalWriteRequest(streamRecord, null, cf, context);
-        append0(context, writeRequest, false);
+        synchronized (lifecycleLock) {
+            if (shutdownStarted) {
+                cf.completeExceptionally(new IOException("S3Storage is shutdown"));
+            } else {
+                pendingAppends.add(cf);
+                append0(context, writeRequest, false);
+            }
+        }
         return cf.whenComplete((nil, ex) -> {
+            pendingAppends.remove(cf);
             streamRecord.release();
             APPEND_STORAGE_LATENCY.record(TimerUtil.timeElapsedSince(startTime, TimeUnit.NANOSECONDS));
         });
@@ -427,16 +484,21 @@ public class S3Storage implements Storage {
 
     private void tryDrainBackoffRecords() {
         try {
-            for (; ; ) {
-                WalWriteRequest request = backoffRecords.peek();
-                if (request == null) {
-                    break;
+            synchronized (lifecycleLock) {
+                if (shutdownStarted) {
+                    return;
                 }
-                if (append0(request.context, request, true)) {
-                    LOGGER.warn("try drain backoff record fail, still backoff");
-                    break;
+                for (; ; ) {
+                    WalWriteRequest request = backoffRecords.peek();
+                    if (request == null) {
+                        break;
+                    }
+                    if (append0(request.context, request, true)) {
+                        LOGGER.warn("try drain backoff record fail, still backoff");
+                        break;
+                    }
+                    backoffRecords.poll();
                 }
-                backoffRecords.poll();
             }
         } catch (Throwable e) {
             LOGGER.error("[UNEXPECTED] tryDrainBackoffRecords fail", e);
@@ -845,17 +907,25 @@ public class S3Storage implements Storage {
     class DelayTrim {
         private final long delayMillis;
         private final BlockingQueue<Pair<RecordOffset, CompletableFuture<Void>>> offsets = new LinkedBlockingQueue<>();
+        private final List<CompletableFuture<Void>> inflightTrims = new CopyOnWriteArrayList<>();
+        private boolean closed = false;
 
         public DelayTrim(long delayMillis) {
             this.delayMillis = delayMillis;
         }
 
-        public void trim(RecordOffset recordOffset, CompletableFuture<Void> cf) {
+        public synchronized void trim(RecordOffset recordOffset, CompletableFuture<Void> cf) {
+            if (closed) {
+                cf.completeExceptionally(new IllegalStateException("WAL trim is closed"));
+                return;
+            }
+            inflightTrims.add(cf);
+            cf.whenComplete((nil, ex) -> inflightTrims.remove(cf));
+            Pair<RecordOffset, CompletableFuture<Void>> trim = Pair.of(recordOffset, cf);
             if (delayMillis == 0) {
-                LOGGER.info("try trim WAL to {}", recordOffset);
-                FutureUtil.propagate(deltaWAL.trim(recordOffset), cf);
+                run(trim);
             } else {
-                offsets.add(Pair.of(recordOffset, cf));
+                offsets.add(trim);
                 Threads.COMMON_SCHEDULER.schedule(() -> {
                     run();
                 }, delayMillis, TimeUnit.MILLISECONDS);
@@ -863,23 +933,39 @@ public class S3Storage implements Storage {
         }
 
         private void run() {
-            Pair<RecordOffset, CompletableFuture<Void>> pair = offsets.poll();
-            if (pair == null) {
+            Pair<RecordOffset, CompletableFuture<Void>> trim;
+            synchronized (this) {
+                trim = offsets.poll();
+            }
+            if (trim == null) {
                 return;
             }
-            LOGGER.info("try trim WAL to {}", pair.getKey());
-            FutureUtil.propagate(deltaWAL.trim(pair.getKey()), pair.getValue());
+            run(trim);
+        }
+
+        private void run(Pair<RecordOffset, CompletableFuture<Void>> trim) {
+            LOGGER.info("try trim WAL to {}", trim.getKey());
+            FutureUtil.propagate(deltaWAL.trim(trim.getKey()), trim.getValue());
+        }
+
+        public void flush() {
+            flush(false);
         }
 
         public void close() {
-            List<CompletableFuture<Void>> futures = new ArrayList<>();
+            flush(true);
+        }
+
+        private void flush(boolean close) {
             List<Pair<RecordOffset, CompletableFuture<Void>>> pending = new ArrayList<>();
-            offsets.drainTo(pending);
-            for (Pair<RecordOffset, CompletableFuture<Void>> pair : pending) {
-                FutureUtil.propagate(deltaWAL.trim(pair.getKey()), pair.getValue());
-                futures.add(pair.getValue());
+            synchronized (this) {
+                if (close) {
+                    closed = true;
+                }
+                offsets.drainTo(pending);
             }
-            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+            pending.forEach(this::run);
+            CompletableFuture.allOf(inflightTrims.toArray(new CompletableFuture[0])).join();
         }
     }
 

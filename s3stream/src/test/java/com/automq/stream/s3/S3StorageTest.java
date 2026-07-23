@@ -60,12 +60,14 @@ import java.util.stream.Collectors;
 import static com.automq.stream.s3.TestUtils.random;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -254,6 +256,83 @@ public class S3StorageTest {
         assertEquals(234, streamRanges.get(1).getStreamId());
         assertEquals(100, streamRanges.get(1).getStartOffset());
         assertEquals(101, streamRanges.get(1).getEndOffset());
+    }
+
+    /**
+     * Given a fast-closed stream still has WAL data awaiting object commit, when storage shuts down, then shutdown
+     * rejects later appends even with concurrent shutdown callers, waits for the commit, and preserves the WAL until
+     * the drain completes.
+     */
+    @Test
+    public void testShutdownDrainsUploadsBeforeClosingWal() throws Exception {
+        CompletableFuture<CommitStreamSetObjectResponse> commitFuture = new CompletableFuture<>();
+        Mockito.when(objectManager.prepareObject(eq(1), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(16L));
+        Mockito.when(objectManager.commitStreamSetObject(any())).thenReturn(commitFuture);
+        storage.append(newRecord(233L, 10L)).get(1, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> shutdownFuture = CompletableFuture.runAsync(storage::shutdown);
+
+        verify(objectManager, timeout(1000)).commitStreamSetObject(any());
+        assertFalse(shutdownFuture.isDone());
+        verify(wal, never()).shutdownGracefully();
+        CompletableFuture<Void> concurrentShutdown = CompletableFuture.runAsync(storage::shutdown);
+        CompletableFuture<Void> rejectedAppend = storage.append(newRecord(233L, 11L));
+        assertThrows(ExecutionException.class, () -> rejectedAppend.get(1, TimeUnit.SECONDS));
+
+        commitFuture.complete(new CommitStreamSetObjectResponse());
+        shutdownFuture.get(1, TimeUnit.SECONDS);
+        concurrentShutdown.get(1, TimeUnit.SECONDS);
+        verify(wal).shutdownGracefully();
+    }
+
+    /**
+     * Given a committed upload still has a delayed WAL trim, when storage shuts down, then shutdown flushes the trim
+     * and keeps the WAL open until that trim completes.
+     */
+    @Test
+    public void testShutdownFlushesPendingTrimBeforeClosingWal() throws Exception {
+        config.snapshotReadEnable(true);
+        S3Storage snapshotStorage = new S3Storage(config, wal,
+            streamManager, objectManager, blockCache, objectStorage, mock(StorageFailureHandler.class));
+        CompletableFuture<Void> trimFuture = new CompletableFuture<>();
+        Mockito.when(objectManager.prepareObject(eq(1), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(16L));
+        Mockito.when(objectManager.commitStreamSetObject(any()))
+            .thenReturn(CompletableFuture.completedFuture(new CommitStreamSetObjectResponse()));
+        Mockito.doReturn(trimFuture).when(wal).trim(any());
+        snapshotStorage.append(newRecord(233L, 10L)).get(1, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> shutdownFuture = CompletableFuture.runAsync(snapshotStorage::shutdown);
+
+        verify(wal, timeout(1000)).trim(any());
+        assertFalse(shutdownFuture.isDone());
+        verify(wal, never()).shutdownGracefully();
+
+        trimFuture.complete(null);
+        shutdownFuture.get(1, TimeUnit.SECONDS);
+        verify(wal).shutdownGracefully();
+    }
+
+    /**
+     * Given an append was admitted before shutdown but backed off before entering the WAL, when storage shuts down,
+     * then the accepted append enters the WAL and commits instead of being rejected at the shutdown boundary.
+     */
+    @Test
+    public void testShutdownDrainsAcceptedBackoffAppend() throws Exception {
+        Mockito.when(objectManager.prepareObject(eq(1), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(16L));
+        Mockito.when(objectManager.commitStreamSetObject(any()))
+            .thenReturn(CompletableFuture.completedFuture(new CommitStreamSetObjectResponse()));
+        doThrow(new OverCapacityException("back off once")).doCallRealMethod().when(wal).append(any(), any());
+        CompletableFuture<Void> appendFuture = storage.append(newRecord(233L, 10L));
+
+        CompletableFuture<Void> shutdownFuture = CompletableFuture.runAsync(storage::shutdown);
+
+        appendFuture.get(1, TimeUnit.SECONDS);
+        shutdownFuture.get(1, TimeUnit.SECONDS);
+        verify(objectManager).commitStreamSetObject(any());
+        verify(wal).shutdownGracefully();
     }
 
     @Test
