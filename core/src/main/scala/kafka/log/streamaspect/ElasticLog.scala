@@ -586,10 +586,6 @@ class ElasticLog(val metaStream: MetaStream,
                             prepareResult = PartitionHandoffPreparer.PrepareResult.failure()
                     }
                     prepareNanos = System.nanoTime() - prepareStartNanos
-                    FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.FREEZE, freezeNanos)
-                    FastReassignmentMetrics.recordPhase(
-                        FastReassignmentMetrics.Phase.LINGER_PREPARE, prepareNanos)
-                    FastReassignmentMetrics.recordPrepare(prepareResult, prepareNanos)
                     FastReassignmentObservability.logPrepare(context.topicId(), topicPartition.partition(),
                         handoffEndOffset, prepareResult, freezeNanos, prepareNanos)
                 } catch {
@@ -608,10 +604,6 @@ class ElasticLog(val metaStream: MetaStream,
             }
             if (reassignmentContext.isPresent) {
                 val context = reassignmentContext.get()
-                FastReassignmentMetrics.recordPhase(
-                    FastReassignmentMetrics.Phase.INFLIGHT_DRAIN, inflightDrainNanos)
-                FastReassignmentMetrics.recordPhase(
-                    FastReassignmentMetrics.Phase.CONTROLLER_CLOSE, controllerCloseNanos)
                 FastReassignmentObservability.logClose(context.topicId(), topicPartition.partition(),
                     handoffEndOffset, prepareResult, inflightDrainNanos, freezeNanos, prepareNanos,
                     controllerCloseNanos)
@@ -914,7 +906,7 @@ object ElasticLog extends Logging {
         var metaStreamOpenNanos = 0L
         var replayNanos = 0L
         var remainingStreamOpenNanos = 0L
-        var openReason = FastReassignmentMetrics.FallbackReason.CACHE_MISS
+        var openReason = FastReassignmentObservability.FallbackReason.CACHE_MISS
         var handoffApplied = false
 
         val key = formatStreamKey(namespace, topicPartition, topicId)
@@ -986,19 +978,17 @@ object ElasticLog extends Logging {
                     try {
                         val replayed = metaStream.replay(handoff.get.metaStreamHandoff()).asScala
                         handoffApplied = true
-                        openReason = FastReassignmentMetrics.FallbackReason.NONE
+                        openReason = FastReassignmentObservability.FallbackReason.NONE
                         replayed
                     } catch {
                         case NonFatal(e) =>
-                            openReason = FastReassignmentMetrics.FallbackReason.REPLAY_FAILURE
-                            if (fastReassignmentTarget) FastReassignmentMetrics.recordFallback(openReason)
+                            openReason = FastReassignmentObservability.FallbackReason.REPLAY_FAILURE
                             warn(s"${logIdent}failed to replay prepared MetaStream handoff; falling back to ObjectStorage", e)
                             try {
                                 metaStream.replay().asScala
                             } catch {
                                 case objectStorageFailure: Throwable =>
-                                    openReason = FastReassignmentMetrics.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE
-                                    if (fastReassignmentTarget) FastReassignmentMetrics.recordFallback(openReason)
+                                    openReason = FastReassignmentObservability.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE
                                     throw objectStorageFailure
                             }
                     }
@@ -1007,18 +997,12 @@ object ElasticLog extends Logging {
                         metaStream.replay().asScala
                     } catch {
                         case objectStorageFailure: Throwable =>
-                            openReason = FastReassignmentMetrics.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE
-                            if (fastReassignmentTarget) FastReassignmentMetrics.recordFallback(openReason)
+                            openReason = FastReassignmentObservability.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE
                             throw objectStorageFailure
                     }
                 }
             } finally {
                 replayNanos = System.nanoTime() - replayStartNanos
-                if (!metaNotExists && fastReassignmentTarget) {
-                    FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.META_STREAM_OPEN,
-                        metaStreamOpenNanos)
-                    FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.REPLAY, replayNanos)
-                }
             }
             // AutoMQ inject end
 
@@ -1103,18 +1087,12 @@ object ElasticLog extends Logging {
                 partitionMeta.setCleanedShutdown(false)
                 elasticLog.persistPartitionMeta()
             }
-            if (!metaNotExists && fastReassignmentTarget) {
-                FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.REMAINING_STREAM_OPEN,
-                    remainingStreamOpenNanos)
-            }
             elasticLog
         } catch {
             case e: Throwable =>
                 if (!metaNotExists && fastReassignmentTarget && handoffEndOffset >= 0 &&
-                    openReason == FastReassignmentMetrics.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE) {
+                    openReason == FastReassignmentObservability.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE) {
                     val totalReadinessNanos = System.nanoTime() - readinessStartNanos
-                    FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.TOTAL_READINESS,
-                        totalReadinessNanos)
                     FastReassignmentObservability.logOpen(topicId.get, topicPartition.partition(), handoffEndOffset,
                         FastReassignmentObservability.OpenResult.FAILURE, openReason, metaStreamOpenNanos, replayNanos, remainingStreamOpenNanos,
                         totalReadinessNanos)

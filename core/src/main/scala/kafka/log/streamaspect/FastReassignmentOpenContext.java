@@ -28,7 +28,7 @@ public final class FastReassignmentOpenContext {
     private final int partitionId;
     private final long handoffEndOffset;
     private final FastReassignmentObservability.OpenResult result;
-    private final FastReassignmentMetrics.FallbackReason reason;
+    private final FastReassignmentObservability.FallbackReason reason;
     private final long metaStreamOpenNanos;
     private final long replayNanos;
     private final long remainingStreamOpenNanos;
@@ -40,7 +40,7 @@ public final class FastReassignmentOpenContext {
         int partitionId,
         long handoffEndOffset,
         FastReassignmentObservability.OpenResult result,
-        FastReassignmentMetrics.FallbackReason reason,
+        FastReassignmentObservability.FallbackReason reason,
         long metaStreamOpenNanos,
         long replayNanos,
         long remainingStreamOpenNanos,
@@ -63,7 +63,6 @@ public final class FastReassignmentOpenContext {
             return;
         }
         long totalReadinessNanos = System.nanoTime() - readinessStartNanos;
-        FastReassignmentMetrics.recordPhase(FastReassignmentMetrics.Phase.TOTAL_READINESS, totalReadinessNanos);
         FastReassignmentObservability.logOpen(topicId, partitionId, handoffEndOffset, result, reason,
             metaStreamOpenNanos, replayNanos, remainingStreamOpenNanos, totalReadinessNanos);
     }

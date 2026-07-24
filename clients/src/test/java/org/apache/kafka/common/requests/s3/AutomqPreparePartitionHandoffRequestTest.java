@@ -39,6 +39,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+/** Verifies the public request and response contract for partition metadata handoff preparation. */
 @Tag("S3Unit")
 public class AutomqPreparePartitionHandoffRequestTest {
 

@@ -81,11 +81,13 @@ class ElasticReplicaManagerTest extends ReplicaManagerTest {
   }
 
   /**
-   * A normal single-replica reassignment is finalized from the Controller's [target, source] transition state. Verify
-   * the public metadata-delta seam carries that transition into the graceful source handoff path.
+   * A normal single-replica reassignment removes the source through a singleton-target transition whose leader is
+   * either temporarily absent or already elected. Verify the public metadata-delta seam carries both forms into the
+   * graceful source handoff path.
    */
-  @Test
-  def testCompletingSingleReplicaReassignmentActivatesGracefulClose(): Unit = {
+  @ParameterizedTest
+  @ValueSource(ints = Array(-1, 2))
+  def testCompletingSingleReplicaReassignmentActivatesGracefulClose(newLeader: Int): Unit = {
     val sourceId = config.nodeId
     val targetId = 2
     val tp = new TopicPartition("graceful-reassignment", 0)
@@ -143,7 +145,7 @@ class ElasticReplicaManagerTest extends ReplicaManagerTest {
         .setIsr(Seq[Integer](targetId).asJava)
         .setRemovingReplicas(Collections.emptyList())
         .setAddingReplicas(Collections.emptyList())
-        .setLeader(targetId))
+        .setLeader(newLeader))
 
       val finalImage = metadataImage(completionDelta.apply(), AutoMQVersion.V6)
       assertThrows(classOf[Throwable], () =>

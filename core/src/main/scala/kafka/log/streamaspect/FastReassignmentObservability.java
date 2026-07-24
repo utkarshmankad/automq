@@ -23,6 +23,7 @@ import org.apache.kafka.common.Uuid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /** Emits the stable operator-facing markers for fast reassignment lifecycle transitions. */
@@ -43,7 +44,7 @@ public final class FastReassignmentObservability {
         LOGGER.info("FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
                 + "freezeMs={} lingerPrepareMs={}",
             topicId, partitionId, handoffEndOffset, result.prepared() ? "success" : "fallback",
-            result.fallbackReason().metricValue(), millis(freezeNanos), millis(prepareNanos));
+            result.fallbackReason().logValue(), millis(freezeNanos), millis(prepareNanos));
     }
 
     static void logClose(
@@ -58,7 +59,7 @@ public final class FastReassignmentObservability {
     ) {
         LOGGER.info("FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
                 + "inflightDrainMs={} freezeMs={} lingerPrepareMs={} controllerCloseMs={}",
-            topicId, partitionId, handoffEndOffset, "success", prepareResult.fallbackReason().metricValue(),
+            topicId, partitionId, handoffEndOffset, "success", prepareResult.fallbackReason().logValue(),
             millis(inflightDrainNanos), millis(freezeNanos), millis(prepareNanos), millis(controllerCloseNanos));
     }
 
@@ -67,7 +68,7 @@ public final class FastReassignmentObservability {
         int partitionId,
         long handoffEndOffset,
         OpenResult result,
-        FastReassignmentMetrics.FallbackReason reason,
+        FallbackReason reason,
         long metaStreamOpenNanos,
         long replayNanos,
         long remainingStreamOpenNanos,
@@ -75,7 +76,7 @@ public final class FastReassignmentObservability {
     ) {
         LOGGER.info("FAST_REASSIGNMENT_OPEN topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
                 + "metaStreamOpenMs={} replayMs={} remainingStreamOpenMs={} totalReadinessMs={}",
-            topicId, partitionId, handoffEndOffset, result.metricValue(), reason.metricValue(), millis(metaStreamOpenNanos),
+            topicId, partitionId, handoffEndOffset, result.logValue(), reason.logValue(), millis(metaStreamOpenNanos),
             millis(replayNanos), millis(remainingStreamOpenNanos), millis(totalReadinessNanos));
     }
 
@@ -90,8 +91,26 @@ public final class FastReassignmentObservability {
         FAILURE;
 
         /** Returns the lower-case log value. */
-        public String metricValue() {
-            return name().toLowerCase(java.util.Locale.ROOT);
+        public String logValue() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /** Finite reason values in the stable lifecycle marker contract. */
+    public enum FallbackReason {
+        NONE,
+        PREPARE_FAILURE,
+        PREPARE_TIMEOUT,
+        HANDOFF_TOO_LARGE,
+        CACHE_MISS,
+        CACHE_EXPIRED,
+        CACHE_SIZE_EVICTED,
+        REPLAY_FAILURE,
+        OBJECT_STORAGE_REPLAY_FAILURE;
+
+        /** Returns the lower-snake-case log value. */
+        public String logValue() {
+            return name().toLowerCase(Locale.ROOT);
         }
     }
 }

@@ -43,6 +43,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/** Verifies partition handoff batching, timeout, and one-attempt sender behavior. */
 @Tag("S3Unit")
 public class PartitionHandoffSenderTest {
 
@@ -84,7 +85,7 @@ public class PartitionHandoffSenderTest {
         PartitionHandoffPreparer.PrepareResult result = sender.prepareOutcome(node(1), handoff).join();
 
         assertFalse(result.prepared());
-        assertEquals(FastReassignmentMetrics.FallbackReason.HANDOFF_TOO_LARGE, result.fallbackReason());
+        assertEquals(FastReassignmentObservability.FallbackReason.HANDOFF_TOO_LARGE, result.fallbackReason());
         assertEquals(0, network.requests.size());
     }
 
@@ -243,7 +244,7 @@ public class PartitionHandoffSenderTest {
         scheduler.runNext(100, TimeUnit.MILLISECONDS);
 
         assertFalse(result.join().prepared());
-        assertEquals(FastReassignmentMetrics.FallbackReason.PREPARE_TIMEOUT, result.join().fallbackReason());
+        assertEquals(FastReassignmentObservability.FallbackReason.PREPARE_TIMEOUT, result.join().fallbackReason());
     }
 
     private static Node node(int id) {

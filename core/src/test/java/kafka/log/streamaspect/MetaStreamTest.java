@@ -45,6 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/** Verifies MetaStream freeze, snapshot, and replay lifecycle behavior. */
 @Tag("S3Unit")
 public class MetaStreamTest {
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();

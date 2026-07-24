@@ -38,18 +38,19 @@ public interface PartitionHandoffPreparer {
 
     /** Stable source-side outcome of the optional prepare attempt. */
     final class PrepareResult {
-        private static final PrepareResult SUCCESS = new PrepareResult(true, FastReassignmentMetrics.FallbackReason.NONE);
+        private static final PrepareResult SUCCESS =
+            new PrepareResult(true, FastReassignmentObservability.FallbackReason.NONE);
         private static final PrepareResult FAILURE =
-            new PrepareResult(false, FastReassignmentMetrics.FallbackReason.PREPARE_FAILURE);
+            new PrepareResult(false, FastReassignmentObservability.FallbackReason.PREPARE_FAILURE);
         private static final PrepareResult TIMEOUT =
-            new PrepareResult(false, FastReassignmentMetrics.FallbackReason.PREPARE_TIMEOUT);
+            new PrepareResult(false, FastReassignmentObservability.FallbackReason.PREPARE_TIMEOUT);
         private static final PrepareResult TOO_LARGE =
-            new PrepareResult(false, FastReassignmentMetrics.FallbackReason.HANDOFF_TOO_LARGE);
+            new PrepareResult(false, FastReassignmentObservability.FallbackReason.HANDOFF_TOO_LARGE);
 
         private final boolean prepared;
-        private final FastReassignmentMetrics.FallbackReason fallbackReason;
+        private final FastReassignmentObservability.FallbackReason fallbackReason;
 
-        private PrepareResult(boolean prepared, FastReassignmentMetrics.FallbackReason fallbackReason) {
+        private PrepareResult(boolean prepared, FastReassignmentObservability.FallbackReason fallbackReason) {
             this.prepared = prepared;
             this.fallbackReason = fallbackReason;
         }
@@ -80,7 +81,7 @@ public interface PartitionHandoffPreparer {
         }
 
         /** Returns the stable fallback reason, or {@code NONE} on success. */
-        public FastReassignmentMetrics.FallbackReason fallbackReason() {
+        public FastReassignmentObservability.FallbackReason fallbackReason() {
             return fallbackReason;
         }
     }

@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+/** Verifies bounded, expiring, get-once partition handoff staging. */
 @Tag("S3Unit")
 public class PartitionHandoffCacheTest {
 
@@ -68,7 +69,7 @@ public class PartitionHandoffCacheTest {
 
         PartitionHandoffCache.TakeResult result = cache.takeResult(handoff.key());
         assertEquals(Optional.empty(), result.handoff());
-        assertEquals(FastReassignmentMetrics.FallbackReason.CACHE_EXPIRED, result.reason());
+        assertEquals(FastReassignmentObservability.FallbackReason.CACHE_EXPIRED, result.reason());
     }
 
     /**
@@ -85,7 +86,7 @@ public class PartitionHandoffCacheTest {
 
         PartitionHandoffCache.TakeResult result = cache.takeResult(first.key());
         assertEquals(Optional.empty(), result.handoff());
-        assertEquals(FastReassignmentMetrics.FallbackReason.CACHE_SIZE_EVICTED, result.reason());
+        assertEquals(FastReassignmentObservability.FallbackReason.CACHE_SIZE_EVICTED, result.reason());
         assertEquals(Optional.of(second), cache.take(second.key()));
     }
 
@@ -98,7 +99,7 @@ public class PartitionHandoffCacheTest {
         PartitionHandoffCache.TakeResult result = cache(1024, Ticker.systemTicker()).takeResult(handoff.key());
 
         assertEquals(Optional.empty(), result.handoff());
-        assertEquals(FastReassignmentMetrics.FallbackReason.CACHE_MISS, result.reason());
+        assertEquals(FastReassignmentObservability.FallbackReason.CACHE_MISS, result.reason());
     }
 
     /**

@@ -40,7 +40,9 @@ import java.util.concurrent.{Executors, TimeUnit}
 
 object Kafka extends Logging {
 
+  // AutoMQ inject start
   private val BrokerShutdownTimeout = Duration.ofMinutes(5)
+  // AutoMQ inject end
 
   def getPropsFromArgs(args: Array[String]): Properties = {
     val optionParser = new OptionParser(false)

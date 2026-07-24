@@ -65,15 +65,16 @@ final class FastReassignmentTransition {
         if (oldPartition == null || newPartition == null) {
             return Optional.empty();
         }
-        boolean validOwners = oldPartition.leader >= 0 && newPartition.leader >= 0
-            && oldPartition.leader != newPartition.leader;
         boolean finalSingleton = newPartition.replicas.length == 1
-            && newPartition.replicas[0] == newPartition.leader;
-        if (!validOwners || !finalSingleton) {
+            && (newPartition.leader == -1 || newPartition.replicas[0] == newPartition.leader);
+        if (oldPartition.leader < 0 || !finalSingleton) {
             return Optional.empty();
         }
         int sourceId = oldPartition.leader;
-        int targetId = newPartition.leader;
+        int targetId = newPartition.replicas[0];
+        if (sourceId == targetId) {
+            return Optional.empty();
+        }
         boolean directMove = Arrays.equals(oldPartition.replicas, new int[] {sourceId});
         boolean completingMove = asSet(oldPartition.replicas).equals(Set.of(sourceId, targetId))
             && Arrays.equals(oldPartition.removingReplicas, new int[] {sourceId})
