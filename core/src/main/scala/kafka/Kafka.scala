@@ -40,10 +40,6 @@ import java.util.concurrent.{Executors, TimeUnit}
 
 object Kafka extends Logging {
 
-  // AutoMQ inject start
-  private val BrokerShutdownTimeout = Duration.ofMinutes(5)
-  // AutoMQ inject end
-
   def getPropsFromArgs(args: Array[String]): Properties = {
     val optionParser = new OptionParser(false)
     val overrideOpt = optionParser.accepts("override", "Optional property that should override values set in server.properties file")
@@ -131,27 +127,6 @@ object Kafka extends Logging {
     }
   }
 
-  // AutoMQ inject start
-  private[kafka] def shutdown(server: Server, timeout: Duration): Unit = {
-    val watchdogExecutor = Executors.newSingleThreadScheduledExecutor(
-      ThreadUtils.createThreadFactory("broker-shutdown-watchdog", true))
-    val watchdog = watchdogExecutor.schedule(new Runnable {
-      override def run(): Unit = {
-        val threadDump = ManagementFactory.getThreadMXBean.dumpAllThreads(true, true).mkString("\n")
-        fatal(s"Broker shutdown timed out after $timeout. Halting Kafka.\n$threadDump")
-        Exit.halt(1)
-      }
-    }, timeout.toNanos, TimeUnit.NANOSECONDS)
-    try {
-      server.shutdown()
-      S3RollingFileAppender.shutdown()
-    } finally {
-      watchdog.cancel(false)
-      watchdogExecutor.shutdownNow()
-    }
-  }
-  // AutoMQ inject end
-
   def main(args: Array[String]): Unit = {
     try {
       // AutoMQ for Kafka inject start
@@ -202,4 +177,27 @@ object Kafka extends Logging {
     }
     Exit.exit(0)
   }
+
+  // AutoMQ inject start
+  private val BrokerShutdownTimeout = Duration.ofMinutes(5)
+
+  private[kafka] def shutdown(server: Server, timeout: Duration): Unit = {
+    val watchdogExecutor = Executors.newSingleThreadScheduledExecutor(
+      ThreadUtils.createThreadFactory("broker-shutdown-watchdog", true))
+    val watchdog = watchdogExecutor.schedule(new Runnable {
+      override def run(): Unit = {
+        val threadDump = ManagementFactory.getThreadMXBean.dumpAllThreads(true, true).mkString("\n")
+        fatal(s"Broker shutdown timed out after $timeout. Halting Kafka.\n$threadDump")
+        Exit.halt(1)
+      }
+    }, timeout.toNanos, TimeUnit.NANOSECONDS)
+    try {
+      server.shutdown()
+      S3RollingFileAppender.shutdown()
+    } finally {
+      watchdog.cancel(false)
+      watchdogExecutor.shutdownNow()
+    }
+  }
+  // AutoMQ inject end
 }

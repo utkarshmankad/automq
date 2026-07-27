@@ -12,7 +12,7 @@ import kafka.automq.partition.snapshot.PartitionSnapshotsManager
 import kafka.automq.zerozone.ZeroZoneThreadLocalContext
 import kafka.cluster.Partition
 import kafka.log.remote.RemoteLogManager
-import kafka.log.streamaspect.{ElasticLogManager, ElasticUnifiedLog, GracefulReassignmentCloseContext, OpenHint, PartitionStatusTracker, ReadHint}
+import kafka.log.streamaspect.{ElasticLogManager, GracefulReassignmentCloseContext, OpenHint, PartitionStatusTracker, ReadHint}
 import kafka.log.{LogManager, UnifiedLog}
 import kafka.server.Limiter.Handler
 import kafka.server.QuotaFactory.QuotaManagers
@@ -51,7 +51,6 @@ import scala.collection.{Seq, mutable}
 import scala.compat.java8.OptionConverters
 import scala.compat.java8.OptionConverters.RichOptionalGeneric
 import scala.jdk.CollectionConverters.{CollectionHasAsScala, EnumerationHasAsScala, MapHasAsScala, SetHasAsJava}
-import scala.util.control.NonFatal
 
 object ElasticReplicaManager {
   private val LABEL_FETCH_LIMITER_NAME = AttributeKey.stringKey("limiter_name")
@@ -291,17 +290,16 @@ class ElasticReplicaManager(
                 try {
                   Option(gracefulReassignmentTargets.get(topicPartition)) match {
                     case Some(target) =>
-                      val reassignmentContext = for {
-                        preparer <- ElasticLogManager.instance().flatMap(_.partitionHandoffPreparer)
-                        topicId <- hostedPartition.partition.topicId
-                      } yield new GracefulReassignmentCloseContext(target, topicId, preparer)
+                      val reassignmentContext = hostedPartition.partition.topicId
+                        .map(topicId => new GracefulReassignmentCloseContext(
+                          target, topicId, topicPartition.partition()))
                       hostedPartition.partition.close(Optional.ofNullable(reassignmentContext.orNull))
                     case None => hostedPartition.partition.close()
                   }
                 } catch {
                   case e: Throwable =>
                     // Keep the stopped source reachable so replaying the same metadata delta can retry close. The
-                    // handoff prepare future is memoized by ElasticLog, so a close retry never retries prepare.
+                    // MetaStream memoizes freeze and the handoff prepare attempt, so a close retry never retries prepare.
                     allPartitions.putIfNotExists(topicPartition, hostedPartition)
                     throw e
                 }
@@ -1218,21 +1216,6 @@ class ElasticReplicaManager(
     OptionConverters.toScala(FastReassignmentTransition.classify(tp, delta, newImage))
       .exists(_.targetId() == config.nodeId)
 
-  private def completeFastReassignmentOpen(tp: TopicPartition): Unit = {
-    try {
-      getPartition(tp) match {
-        case HostedPartition.Online(partition) =>
-          partition.localLogOrException match {
-            case log: ElasticUnifiedLog => log.getLocalLog().completeFastReassignmentOpen()
-            case _ => stateChangeLogger.warn(s"Fast reassignment target $tp does not use an ElasticUnifiedLog")
-          }
-        case _ => stateChangeLogger.warn(s"Fast reassignment target $tp is not online at write readiness")
-      }
-    } catch {
-      case NonFatal(e) => stateChangeLogger.warn(s"Unable to emit fast reassignment OPEN for $tp", e)
-    }
-  }
-
   /**
    * Apply a KRaft topic change delta.
    *
@@ -1329,9 +1312,6 @@ class ElasticReplicaManager(
                       alterPartitionManager.tryElectLeader(tp)
                     } else {
                       tracker.leader()
-                      // The context itself is absent for ordinary opens. Completing unconditionally also covers a
-                      // restarted target classified from durable Controller stream ownership rather than an old delta.
-                      completeFastReassignmentOpen(tp)
                     }
                   } catch {
                     case t: Throwable => {

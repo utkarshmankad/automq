@@ -37,23 +37,22 @@ import org.apache.kafka.storage.internals.log.{LogConfig, LogDirFailureChannel, 
 import org.slf4j.LoggerFactory
 
 import java.io.File
-import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, Executors, ScheduledExecutorService}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, Executors}
 import scala.jdk.CollectionConverters.ConcurrentMapHasAsScala
 
 /**
  * Owns the elastic log client and all process-local partition handoff resources for one broker lifecycle.
  *
- * The handoff RPC sender and its timeout scheduler are created together during initialization and are closed by
- * [[shutdownNow]]. Callers must not reuse the manager, preparer, or cache after shutdown.
+ * The fast reassignment manager creates and hides the handoff sender, target cache, and timeout scheduler; all are
+ * closed together by [[shutdownNow]].
  */
 class ElasticLogManager(val client: Client,
   val openStreamChecker: OpenStreamChecker,
-  val partitionHandoffCache: PartitionHandoffCache = ElasticLogManager.partitionHandoffCache,
-  private val handoffResources: ElasticLogManager.HandoffResources = ElasticLogManager.HandoffResources.empty)
+  private val fastReassignmentManager: FastPartitionReassignmentManager =
+    FastPartitionReassignmentManager.disabled())
   extends Logging {
   this.logIdent = s"[ElasticLogManager] "
   private val elasticLogs = new ConcurrentHashMap[TopicPartition, ElasticUnifiedLog]()
-  val partitionHandoffPreparer: Option[PartitionHandoffPreparer] = handoffResources.preparer
 
   def createLog(dir: File,
     config: LogConfig,
@@ -92,7 +91,7 @@ class ElasticLogManager(val client: Client,
       client,
       NAMESPACE,
       openStreamChecker,
-      partitionHandoffCache,
+      fastReassignmentManager,
       OpenHint.isSnapshotRead
     )
     if (!snapshotRead) {
@@ -130,39 +129,21 @@ class ElasticLogManager(val client: Client,
   }
 
   def shutdownNow(): Unit = {
-    partitionHandoffCache.clear()
-    handoffResources.close()
+    fastReassignmentManager.close()
     client.shutdown()
   }
+
+  private[streamaspect] def stagePartitionHandoffs(handoffs: java.util.Collection[PartitionHandoff]): Boolean =
+    fastReassignmentManager.stage(handoffs)
 
 }
 
 object ElasticLogManager {
-  /** Lifecycle resources for optional broker-to-broker partition handoff. */
-  final case class HandoffResources(preparer: Option[PartitionHandoffPreparer],
-    networkSender: Option[AsyncSender], scheduler: Option[ScheduledExecutorService]) extends AutoCloseable {
-    override def close(): Unit = {
-      networkSender.foreach(_.close())
-      scheduler.foreach(_.shutdownNow())
-    }
-  }
-
-  object HandoffResources {
-    val empty: HandoffResources = HandoffResources(None, None, None)
-  }
-
   val LOGGER = LoggerFactory.getLogger(ElasticLogManager.getClass)
   var INSTANCE: Option[ElasticLogManager] = None
   var NAMESPACE = ""
   val INIT_FUTURE: CompletableFuture[Void] = new CompletableFuture[Void]()
   private var isEnabled = false
-  @volatile private var currentPartitionHandoffCache = new PartitionHandoffCache()
-
-  /**
-   * Process-local, non-durable handoff hints shared by the broker RPC and log-open paths. Entries are consumed once,
-   * expire through PartitionHandoffCache, and are replaced for every ElasticLogManager lifecycle.
-   */
-  def partitionHandoffCache: PartitionHandoffCache = currentPartitionHandoffCache
 
   def init(config: KafkaConfig, clusterId: String, broker: BrokerServer = null) = {
     NAMESPACE = Constants.DEFAULT_NAMESPACE + clusterId
@@ -180,20 +161,19 @@ object ElasticLogManager {
     } else {
       OpenStreamChecker.NOOP
     }
-    val handoffCache = new PartitionHandoffCache()
-    currentPartitionHandoffCache = handoffCache
-    val handoffResources = if (broker != null) {
+    val fastReassignmentManager = if (broker != null) {
       val networkSender = new AsyncSender.BrokersAsyncSender(
         config, broker.metrics, "partition_handoff", Time.SYSTEM,
         "AUTOMQ_PARTITION_HANDOFF", new LogContext())
       val executor = Executors.newSingleThreadScheduledExecutor(
         ThreadUtils.createThreadFactory("partition-handoff-scheduler", true))
-      HandoffResources(Some(new PartitionHandoffSender(networkSender, executor)), Some(networkSender), Some(executor))
+      new FastPartitionReassignmentManager(new PartitionHandoffSender(networkSender, executor),
+        new PartitionHandoffCache(), networkSender, executor)
     } else {
-      HandoffResources.empty
+      FastPartitionReassignmentManager.disabled()
     }
-    INSTANCE = Some(new ElasticLogManager(ClientFactoryProxy.get(context), openStreamChecker, handoffCache,
-      handoffResources))
+    INSTANCE = Some(new ElasticLogManager(ClientFactoryProxy.get(context), openStreamChecker,
+      fastReassignmentManager))
     INSTANCE.foreach(_.startup())
     ElasticLogSegment.txnCache = new FileCache(config.logDirs.head + "/" + "txnindex-cache", 100 * 1024 * 1024)
     ElasticLogSegment.timeCache = new FileCache(config.logDirs.head + "/" + "timeindex-cache", 100 * 1024 * 1024)
@@ -210,6 +190,9 @@ object ElasticLogManager {
   }
 
   def enabled(): Boolean = isEnabled
+
+  def stagePartitionHandoffs(handoffs: java.util.Collection[PartitionHandoff]): Boolean =
+    INSTANCE.exists(_.stagePartitionHandoffs(handoffs))
 
   def removeLog(topicPartition: TopicPartition, log: ElasticUnifiedLog): Unit = {
     instance().get.removeLog(topicPartition, log)

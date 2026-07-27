@@ -18,8 +18,6 @@
  */
 package kafka.log.streamaspect;
 
-import org.apache.kafka.common.Uuid;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,50 +32,47 @@ public final class FastReassignmentObservability {
     }
 
     static void logPrepare(
-        Uuid topicId,
-        int partitionId,
-        long handoffEndOffset,
+        PartitionHandoff.Key correlation,
         PartitionHandoffPreparer.PrepareResult result,
         long freezeNanos,
         long prepareNanos
     ) {
         LOGGER.info("FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
                 + "freezeMs={} lingerPrepareMs={}",
-            topicId, partitionId, handoffEndOffset, result.prepared() ? "success" : "fallback",
+            correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset(),
+            result.prepared() ? "success" : "fallback",
             result.fallbackReason().logValue(), millis(freezeNanos), millis(prepareNanos));
     }
 
     static void logClose(
-        Uuid topicId,
-        int partitionId,
-        long handoffEndOffset,
+        PartitionHandoff.Key correlation,
         PartitionHandoffPreparer.PrepareResult prepareResult,
         long inflightDrainNanos,
+        long dataStreamCloseNanos,
         long freezeNanos,
         long prepareNanos,
-        long controllerCloseNanos
+        long metaStreamCloseNanos
     ) {
         LOGGER.info("FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
-                + "inflightDrainMs={} freezeMs={} lingerPrepareMs={} controllerCloseMs={}",
-            topicId, partitionId, handoffEndOffset, "success", prepareResult.fallbackReason().logValue(),
-            millis(inflightDrainNanos), millis(freezeNanos), millis(prepareNanos), millis(controllerCloseNanos));
+                + "inflightDrainMs={} dataStreamCloseMs={} freezeMs={} lingerPrepareMs={} metaStreamCloseMs={}",
+            correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset(), "success",
+            prepareResult.fallbackReason().logValue(),
+            millis(inflightDrainNanos), millis(dataStreamCloseNanos), millis(freezeNanos), millis(prepareNanos),
+            millis(metaStreamCloseNanos));
     }
 
     static void logOpen(
-        Uuid topicId,
-        int partitionId,
-        long handoffEndOffset,
+        PartitionHandoff.Key correlation,
         OpenResult result,
         FallbackReason reason,
         long metaStreamOpenNanos,
-        long replayNanos,
-        long remainingStreamOpenNanos,
-        long totalReadinessNanos
+        long replayNanos
     ) {
         LOGGER.info("FAST_REASSIGNMENT_OPEN topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
-                + "metaStreamOpenMs={} replayMs={} remainingStreamOpenMs={} totalReadinessMs={}",
-            topicId, partitionId, handoffEndOffset, result.logValue(), reason.logValue(), millis(metaStreamOpenNanos),
-            millis(replayNanos), millis(remainingStreamOpenNanos), millis(totalReadinessNanos));
+                + "metaStreamOpenMs={} replayMs={}",
+            correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset(),
+            result.logValue(), reason.logValue(), millis(metaStreamOpenNanos),
+            millis(replayNanos));
     }
 
     private static long millis(long durationNanos) {

@@ -19,6 +19,8 @@
 
 package kafka.log.streamaspect;
 
+import org.apache.kafka.common.Uuid;
+
 import com.automq.stream.DefaultRecordBatch;
 import com.automq.stream.api.AppendResult;
 import com.automq.stream.api.FetchResult;
@@ -69,6 +71,7 @@ public class MetaStream implements Stream {
     private final Stream innerStream;
     private final ScheduledExecutorService scheduler;
     private final String logIdent;
+    private final FastPartitionReassignmentManager fastReassignmentManager;
     /**
      * metaCache is used to cache meta key values.
      * key: meta key
@@ -84,6 +87,7 @@ public class MetaStream implements Stream {
     private final Set<CompletableFuture<?>> inflightMutations = new HashSet<>();
     private volatile State state = State.OPEN;
     private CompletableFuture<MetaStreamHandoff> frozenHandoffFuture;
+    private CompletableFuture<PreparedClose> preparedCloseFuture;
     private Throwable mutationFailure;
 
     /**
@@ -97,10 +101,28 @@ public class MetaStream implements Stream {
     private volatile boolean replayDone;
 
     public MetaStream(Stream innerStream, ScheduledExecutorService scheduler, String logIdent) {
+        this(innerStream, scheduler, logIdent, FastPartitionReassignmentManager.disabled());
+    }
+
+    /**
+     * Creates a MetaStream with the broker-lifecycle fast reassignment boundary used by close and recovery.
+     *
+     * @param innerStream underlying stream
+     * @param scheduler MetaStream compaction scheduler
+     * @param logIdent log correlation prefix
+     * @param fastReassignmentManager lifecycle-owned handoff manager
+     */
+    public MetaStream(
+        Stream innerStream,
+        ScheduledExecutorService scheduler,
+        String logIdent,
+        FastPartitionReassignmentManager fastReassignmentManager
+    ) {
         this.innerStream = innerStream;
         this.scheduler = scheduler;
         this.metaCache = new ConcurrentHashMap<>();
         this.logIdent = logIdent;
+        this.fastReassignmentManager = fastReassignmentManager;
         this.replayDone = false;
     }
 
@@ -230,6 +252,53 @@ public class MetaStream implements Stream {
         return freeze()
             .thenCompose(handoff -> innerStream.close())
             .thenRun(() -> fenced = true);
+    }
+
+    /**
+     * Freezes final metadata, performs one optional prepare attempt, and closes the inner stream.
+     * Prepare failure or timeout is converted to a fallback outcome and never blocks the inner close. Freeze and the
+     * prepare attempt are memoized, while a failed inner close remains retryable.
+     *
+     * @param context healthy reassignment target identity
+     * @return phase timings and stable prepare outcome for the source close marker
+     */
+    public CompletableFuture<CloseResult> closeForReassignment(GracefulReassignmentCloseContext context) {
+        return prepareCloseOnce(context).thenCompose(prepared -> {
+            long closeStartNanos = System.nanoTime();
+            return innerStream.close().thenApply(nil -> {
+                fenced = true;
+                return new CloseResult(
+                    prepared.handoffEndOffset,
+                    prepared.prepareResult,
+                    prepared.freezeNanos,
+                    prepared.prepareNanos,
+                    System.nanoTime() - closeStartNanos);
+            });
+        });
+    }
+
+    private synchronized CompletableFuture<PreparedClose> prepareCloseOnce(
+        GracefulReassignmentCloseContext context
+    ) {
+        if (preparedCloseFuture != null) {
+            return preparedCloseFuture;
+        }
+        long freezeStartNanos = System.nanoTime();
+        preparedCloseFuture = freeze().thenCompose(handoff -> {
+            long freezeNanos = System.nanoTime() - freezeStartNanos;
+            PartitionHandoff partitionHandoff = new PartitionHandoff(
+                context.topicId(), context.partitionId(), handoff);
+            long prepareStartNanos = System.nanoTime();
+            return fastReassignmentManager.prepare(context.target(), partitionHandoff)
+                .handle((result, exception) -> {
+                    PartitionHandoffPreparer.PrepareResult outcome = exception == null && result != null
+                        ? result : PartitionHandoffPreparer.PrepareResult.failure();
+                    long prepareNanos = System.nanoTime() - prepareStartNanos;
+                    FastReassignmentObservability.logPrepare(partitionHandoff.key(), outcome, freezeNanos, prepareNanos);
+                    return new PreparedClose(handoff.endOffset(), outcome, freezeNanos, prepareNanos);
+                });
+        });
+        return preparedCloseFuture;
     }
 
     public boolean isFenced() {
@@ -386,6 +455,63 @@ public class MetaStream implements Stream {
         return metadata;
     }
 
+    /**
+     * Recovers MetaStream metadata after Controller-authorized open.
+     *
+     * <p>A fast target destructively consumes the exact prepared handoff, publishes replayed state atomically, and
+     * falls back to authoritative ObjectStorage replay on every miss or replay failure. The OPEN marker is emitted
+     * only after either recovery path has successfully published state; ordinary reopen emits no marker.
+     *
+     * @param topicId stable topic identity
+     * @param partitionId partition identity
+     * @param fastReassignmentTarget whether the high-level open classified this broker as the fast target
+     * @param metaStreamOpenNanos elapsed Controller authorization and inner MetaStream open time
+     * @return decoded recovered metadata
+     * @throws IOException when authoritative ObjectStorage replay fails
+     */
+    public Map<String, Object> recover(
+        Uuid topicId,
+        int partitionId,
+        boolean fastReassignmentTarget,
+        long metaStreamOpenNanos
+    ) throws IOException {
+        if (!fastReassignmentTarget) {
+            return replay();
+        }
+        long handoffEndOffset = nextOffset();
+        long replayStartNanos = System.nanoTime();
+        PartitionHandoff.Key correlation = new PartitionHandoff.Key(topicId, partitionId, handoffEndOffset);
+        FastPartitionReassignmentManager.TakeResult takeResult = fastReassignmentManager.take(correlation);
+        FastReassignmentObservability.FallbackReason reason = takeResult.reason();
+        if (takeResult.handoff().isPresent()) {
+            try {
+                Map<String, Object> metadata = replay(takeResult.handoff().get().metaStreamHandoff());
+                FastReassignmentObservability.logOpen(correlation,
+                    FastReassignmentObservability.OpenResult.HANDOFF,
+                    FastReassignmentObservability.FallbackReason.NONE,
+                    metaStreamOpenNanos, System.nanoTime() - replayStartNanos);
+                return metadata;
+            } catch (RuntimeException exception) {
+                reason = FastReassignmentObservability.FallbackReason.REPLAY_FAILURE;
+                LOGGER.warn("{} failed to replay prepared MetaStream handoff; falling back to ObjectStorage",
+                    logIdent, exception);
+            }
+        }
+        try {
+            Map<String, Object> metadata = replay();
+            FastReassignmentObservability.logOpen(correlation,
+                FastReassignmentObservability.OpenResult.FALLBACK, reason,
+                metaStreamOpenNanos, System.nanoTime() - replayStartNanos);
+            return metadata;
+        } catch (IOException | RuntimeException exception) {
+            FastReassignmentObservability.logOpen(correlation,
+                FastReassignmentObservability.OpenResult.FAILURE,
+                FastReassignmentObservability.FallbackReason.OBJECT_STORAGE_REPLAY_FAILURE,
+                metaStreamOpenNanos, System.nanoTime() - replayStartNanos);
+            throw exception;
+        }
+    }
+
     public Optional<ByteBuffer> get(String key) {
         return Optional.ofNullable(metaCache.get(key)).map(o -> o.value.slice());
     }
@@ -536,6 +662,73 @@ public class MetaStream implements Stream {
 
         public ByteBuffer encoded() {
             return encoded.duplicate();
+        }
+    }
+
+    /** Source MetaStream close outcome used to compose the stable partition close marker. */
+    public static final class CloseResult {
+        private final long handoffEndOffset;
+        private final PartitionHandoffPreparer.PrepareResult prepareResult;
+        private final long freezeNanos;
+        private final long prepareNanos;
+        private final long metaStreamCloseNanos;
+
+        private CloseResult(
+            long handoffEndOffset,
+            PartitionHandoffPreparer.PrepareResult prepareResult,
+            long freezeNanos,
+            long prepareNanos,
+            long metaStreamCloseNanos
+        ) {
+            this.handoffEndOffset = handoffEndOffset;
+            this.prepareResult = prepareResult;
+            this.freezeNanos = freezeNanos;
+            this.prepareNanos = prepareNanos;
+            this.metaStreamCloseNanos = metaStreamCloseNanos;
+        }
+
+        /** Returns the immutable MetaStream handoff end offset. */
+        public long handoffEndOffset() {
+            return handoffEndOffset;
+        }
+
+        /** Returns the optional prepare outcome. */
+        public PartitionHandoffPreparer.PrepareResult prepareResult() {
+            return prepareResult;
+        }
+
+        /** Returns elapsed freeze time in nanoseconds. */
+        public long freezeNanos() {
+            return freezeNanos;
+        }
+
+        /** Returns elapsed linger and prepare time in nanoseconds. */
+        public long prepareNanos() {
+            return prepareNanos;
+        }
+
+        /** Returns elapsed inner MetaStream close time in nanoseconds. */
+        public long metaStreamCloseNanos() {
+            return metaStreamCloseNanos;
+        }
+    }
+
+    private static final class PreparedClose {
+        private final long handoffEndOffset;
+        private final PartitionHandoffPreparer.PrepareResult prepareResult;
+        private final long freezeNanos;
+        private final long prepareNanos;
+
+        private PreparedClose(
+            long handoffEndOffset,
+            PartitionHandoffPreparer.PrepareResult prepareResult,
+            long freezeNanos,
+            long prepareNanos
+        ) {
+            this.handoffEndOffset = handoffEndOffset;
+            this.prepareResult = prepareResult;
+            this.freezeNanos = freezeNanos;
+            this.prepareNanos = prepareNanos;
         }
     }
 

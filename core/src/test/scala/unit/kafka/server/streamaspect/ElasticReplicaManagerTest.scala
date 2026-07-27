@@ -5,8 +5,7 @@ import com.automq.stream.api.{CreateStreamOptions, OpenStreamOptions, Stream, St
 import kafka.automq.AutoMQConfig
 import kafka.cluster.{BrokerEndPoint, Partition}
 import kafka.log.remote.RemoteLogManager
-import kafka.log.streamaspect.ElasticLogManager.HandoffResources
-import kafka.log.streamaspect.{ElasticLogManager, MemoryClient, PartitionHandoff, PartitionHandoffPreparer}
+import kafka.log.streamaspect.{ElasticLogManager, FastPartitionReassignmentManager, MemoryClient, PartitionHandoff, PartitionHandoffPreparer}
 import kafka.log.{LocalLog, LogLoader, LogManager, UnifiedLog}
 import kafka.server.QuotaFactory.QuotaManagers
 import kafka.server._
@@ -103,7 +102,7 @@ class ElasticReplicaManagerTest extends ReplicaManagerTest {
     }
     ElasticLogManager.instance().foreach(_.shutdownNow())
     val handoffManager = new ElasticLogManager(new FailCloseOnceMemoryClient(), kafka.log.streamaspect.OpenStreamChecker.NOOP,
-      handoffResources = HandoffResources(Some(preparer), None, None))
+      new FastPartitionReassignmentManager(preparer))
     ElasticLogManager.INSTANCE = Some(handoffManager)
     handoffManager.startup()
     val replicaManager = setupReplicaManagerWithMockedPurgatories(

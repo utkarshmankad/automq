@@ -7,7 +7,7 @@ import com.automq.stream.utils.threads.S3StreamThreadPoolMonitor
 import com.yammer.metrics.core.Histogram
 import kafka.automq.interceptor.{ClientIdMetadata, NoopTrafficInterceptor, ProduceRequestArgs, TrafficInterceptor}
 import kafka.coordinator.transaction.TransactionCoordinator
-import kafka.log.streamaspect.{ElasticLogManager, PartitionHandoff, PartitionHandoffCache, PartitionHandoffSender, ReadHint}
+import kafka.log.streamaspect.{ElasticLogManager, PartitionHandoff, ReadHint}
 import kafka.metrics.KafkaMetricsUtil
 import kafka.network.RequestChannel
 import kafka.server.QuotaFactory.QuotaManagers
@@ -90,9 +90,6 @@ class ElasticKafkaApis(
   private val offsetForLeaderEpochExecutor: ExecutorService = Threads.newFixedFastThreadLocalThreadPoolWithMonitor(1, "kafka-apis-offset-for-leader-epoch-handle-executor", true, LoggerFactory.getLogger(ElasticKafkaApis.getClass))
 
   private var trafficInterceptor: TrafficInterceptor = new NoopTrafficInterceptor(this, metadataCache)
-  // AutoMQ inject start
-  private def stagedPartitionHandoffs = ElasticLogManager.partitionHandoffCache
-  // AutoMQ inject end
   private var snapshotAwaitReadySupplier: Supplier[CompletableFuture[Void]] = () => CompletableFuture.completedFuture(null)
   @volatile private var enterpriseFacadeRef: AnyRef = null
   private val brokerExtensionContext: BrokerExtensionContext = new ElasticBrokerExtensionContext
@@ -103,6 +100,10 @@ class ElasticKafkaApis(
     BrokerExtensionHandleDispatcher.load(context)
 
   protected def isExtensionApi(apiKey: ApiKeys): Boolean = ApiKeys.isExtensionApi(apiKey)
+
+  /** Stages one authorized handoff request through the broker-lifecycle manager. */
+  protected def stagePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Boolean =
+    ElasticLogManager.stagePartitionHandoffs(handoffs)
   @volatile private var fetchListener: FetchListener = FetchListener.NOOP
 
   /**
@@ -941,18 +942,12 @@ class ElasticKafkaApis(
       return
     }
     val handoffs = prepareRequest.data.handoffs.asScala.map(PartitionHandoff.fromProtocol).toList.asJava
-    val requestSize = PartitionHandoffSender.encodedRequestBodySize(handoffs)
-    val admitted = requestSize <= PartitionHandoffSender.DEFAULT_MAX_REQUEST_BODY_SIZE &&
-      stagedPartitionHandoffs.putAll(handoffs)
+    val admitted = stagePartitionHandoffs(handoffs)
     val error = if (admitted) Errors.NONE else Errors.INVALID_REQUEST
     requestHelper.sendMaybeThrottle(request, new AutomqPreparePartitionHandoffResponse(
       new AutomqPreparePartitionHandoffResponseData().setErrorCode(error.code)))
   }
 
-  /**
-   * Returns this broker instance's ephemeral handoff cache for authorized target-side consumption.
-   */
-  def partitionHandoffCache: PartitionHandoffCache = stagedPartitionHandoffs
   // AutoMQ inject end
 
   def setTrafficInterceptor(trafficInterceptor: TrafficInterceptor): Unit = {

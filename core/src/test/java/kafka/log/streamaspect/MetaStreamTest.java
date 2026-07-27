@@ -19,6 +19,9 @@
 
 package kafka.log.streamaspect;
 
+import org.apache.kafka.common.Node;
+import org.apache.kafka.common.Uuid;
+
 import com.automq.stream.DefaultRecordBatch;
 import com.automq.stream.api.AppendResult;
 import com.automq.stream.api.RecordBatch;
@@ -36,6 +39,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -215,6 +219,28 @@ public class MetaStreamTest {
         assertFrozenFailure(() -> metaStream.compact().join());
     }
 
+    /** A failed inner close remains retryable without repeating the frozen handoff prepare attempt. */
+    @Test
+    public void testReassignmentCloseRetryReusesPreparedHandoff() {
+        FailCloseOnceStream innerStream = new FailCloseOnceStream(1L);
+        AtomicInteger prepareAttempts = new AtomicInteger();
+        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
+            prepareAttempts.incrementAndGet();
+            return CompletableFuture.completedFuture(true);
+        });
+        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test", manager);
+        GracefulReassignmentCloseContext context = new GracefulReassignmentCloseContext(
+            new Node(2, "target", 9092), Uuid.ZERO_UUID, 0);
+
+        assertThrows(CompletionException.class, () -> metaStream.closeForReassignment(context).join());
+        MetaStream.CloseResult result = metaStream.closeForReassignment(context).join();
+
+        assertEquals(1, prepareAttempts.get());
+        assertEquals(2, innerStream.closeAttempts.get());
+        assertEquals(0L, result.handoffEndOffset());
+        assertTrue(metaStream.isFenced());
+    }
+
     private static void assertFrozenFailure(Runnable operation) {
         CompletionException exception = assertThrows(CompletionException.class, operation::run);
         assertInstanceOf(IllegalStateException.class, exception.getCause());
@@ -256,6 +282,22 @@ public class MetaStreamTest {
 
         private void failAppend() {
             appendFuture.completeExceptionally(new IllegalStateException("append failed"));
+        }
+    }
+
+    private static final class FailCloseOnceStream extends MemoryClient.StreamImpl {
+        private final AtomicInteger closeAttempts = new AtomicInteger();
+
+        private FailCloseOnceStream(long streamId) {
+            super(streamId);
+        }
+
+        @Override
+        public CompletableFuture<Void> close() {
+            if (closeAttempts.incrementAndGet() == 1) {
+                return CompletableFuture.failedFuture(new IllegalStateException("close failed"));
+            }
+            return CompletableFuture.completedFuture(null);
         }
     }
 }

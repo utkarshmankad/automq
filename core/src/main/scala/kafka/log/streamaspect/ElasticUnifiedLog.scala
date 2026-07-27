@@ -211,6 +211,11 @@ class ElasticUnifiedLog(_logStartOffset: Long,
         // AutoMQ inject start
         elasticLog.metaStream.beginClose()
         // AutoMQ inject end
+        // Avoid holding the UnifiedLog lock while the append callback drains. Final producer/log/partition metadata
+        // must be captured only after every admitted append has completed.
+        val inflightDrainStartNanos = System.nanoTime()
+        elasticLog.lastAppendAckFuture.get()
+        val inflightDrainNanos = System.nanoTime() - inflightDrainStartNanos
         lock synchronized {
             maybeFlushMetadataFile()
             elasticLog.checkIfMemoryMappedBufferClosed()
@@ -224,10 +229,6 @@ class ElasticUnifiedLog(_logStartOffset: Long,
             // flush all inflight data/index
             flush(true)
         }
-        // Avoid holding the UnifiedLog lock while the append callback drains.
-        val inflightDrainStartNanos = System.nanoTime()
-        elasticLog.lastAppendAckFuture.get()
-        val inflightDrainNanos = System.nanoTime() - inflightDrainStartNanos
         lock synchronized {
             elasticLog.close(reassignmentContext, inflightDrainNanos)
         }
@@ -349,7 +350,7 @@ object ElasticUnifiedLog extends Logging {
         client: Client,
         namespace: String,
         openStreamChecker: OpenStreamChecker,
-        partitionHandoffCache: PartitionHandoffCache = ElasticLogManager.partitionHandoffCache,
+        fastReassignmentManager: FastPartitionReassignmentManager = FastPartitionReassignmentManager.disabled(),
         snapshotRead: Boolean = false
     ): ElasticUnifiedLog = {
         val topicPartition = UnifiedLog.parseTopicPartitionName(dir)
@@ -363,7 +364,8 @@ object ElasticUnifiedLog extends Logging {
             val localLog = ElasticFailureHandlers.openWithRetry(topicPartition, forceCleanShutdownRecovery =>
                     ElasticLog(client, namespace, dir, config, scheduler, time, topicPartition,
                         partitionLogDirFailureChannel, new ConcurrentHashMap[String, Int](), maxTransactionTimeoutMs,
-                        producerStateManagerConfig, topicId, leaderEpoch, openStreamChecker, partitionHandoffCache, snapshotRead,
+                        producerStateManagerConfig, topicId, leaderEpoch, openStreamChecker, fastReassignmentManager,
+                        snapshotRead,
                         forceCleanShutdownRecovery),
                 openFailureContext
             )

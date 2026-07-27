@@ -25,23 +25,23 @@ import org.apache.kafka.common.Uuid;
 import java.util.Objects;
 
 /**
- * The complete capability required to fast-close a graceful reassignment source.
+ * The target identity required to fast-close a graceful reassignment source.
  *
- * <p>Presence of this context enables the V6 freeze-and-handoff close path. Keeping the target, topic identity,
- * and preparer together prevents callers from accidentally requesting fast close without a usable handoff attempt.
+ * <p>Presence of this context enables the V6 freeze-and-handoff close path. The broker-lifecycle
+ * {@link FastPartitionReassignmentManager} is already owned by the MetaStream and is deliberately not exposed here.
  */
 public final class GracefulReassignmentCloseContext {
     private final Node target;
     private final Uuid topicId;
-    private final PartitionHandoffPreparer preparer;
+    private final int partitionId;
 
     /**
      * Creates a fast-close capability. All arguments are required.
      */
-    public GracefulReassignmentCloseContext(Node target, Uuid topicId, PartitionHandoffPreparer preparer) {
+    public GracefulReassignmentCloseContext(Node target, Uuid topicId, int partitionId) {
         this.target = Objects.requireNonNull(target, "target");
         this.topicId = Objects.requireNonNull(topicId, "topicId");
-        this.preparer = Objects.requireNonNull(preparer, "preparer");
+        this.partitionId = partitionId;
     }
 
     /**
@@ -58,10 +58,9 @@ public final class GracefulReassignmentCloseContext {
         return topicId;
     }
 
-    /**
-     * Returns the single-attempt handoff transport.
-     */
-    public PartitionHandoffPreparer preparer() {
-        return preparer;
+    /** Returns the partition identity included in the handoff cache key. */
+    public int partitionId() {
+        return partitionId;
     }
+
 }
