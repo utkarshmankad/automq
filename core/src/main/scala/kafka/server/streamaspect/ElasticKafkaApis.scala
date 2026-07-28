@@ -190,9 +190,7 @@ class ElasticKafkaApis(
       request.header.apiKey match {
         case ApiKeys.AUTOMQ_ZONE_ROUTER => handleZoneRouterRequest(request, requestLocal)
         case ApiKeys.AUTOMQ_GET_PARTITION_SNAPSHOT => handleGetPartitionSnapshotRequest(request, requestLocal)
-        // AutoMQ inject start
         case ApiKeys.AUTOMQ_PREPARE_PARTITION_HANDOFF => handlePreparePartitionHandoffRequest(request)
-        // AutoMQ inject end
         case ApiKeys.DELETE_TOPICS => maybeForwardTopicDeletionToController(request, handleDeleteTopicsRequest)
         case ApiKeys.GET_NEXT_NODE_ID => forwardToControllerOrFail(request)
         case ApiKeys.AUTOMQ_UPDATE_GROUP => handleUpdateGroupRequest(request, requestLocal)
@@ -235,9 +233,7 @@ class ElasticKafkaApis(
            | ApiKeys.AUTOMQ_ZONE_ROUTER
            | ApiKeys.AUTOMQ_UPDATE_GROUP
            | ApiKeys.AUTOMQ_GET_PARTITION_SNAPSHOT
-           // AutoMQ inject start
            | ApiKeys.AUTOMQ_PREPARE_PARTITION_HANDOFF
-           // AutoMQ inject end
            | ApiKeys.UPDATE_LICENSE
            | ApiKeys.DESCRIBE_LICENSE
            | ApiKeys.EXPORT_CLUSTER_MANIFEST => handleExtensionRequest(request, requestLocal)

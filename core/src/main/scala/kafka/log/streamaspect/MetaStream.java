@@ -108,7 +108,7 @@ public class MetaStream implements Stream {
     }
 
     /**
-     * Creates a MetaStream with the broker-lifecycle fast reassignment boundary used by close and recovery.
+     * Creates a MetaStream with the broker-lifecycle fast reassignment seam used by close and replay.
      *
      * @param innerStream underlying stream
      * @param scheduler MetaStream compaction scheduler
@@ -242,7 +242,7 @@ public class MetaStream implements Stream {
     }
 
     /**
-     * Freezes metadata and closes the inner stream, optionally preparing an armed reassignment handoff.
+     * Freezes metadata and closes the inner stream, optionally preparing a reassignment handoff.
      *
      * @param fastClose true only when final partition metadata was persisted successfully and handoff is allowed
      * @return close completion
@@ -252,8 +252,11 @@ public class MetaStream implements Stream {
             innerStream.close().thenRun(() -> {
                 fenced = true;
                 prepared.filter(PreparedClose::markCloseLogged)
-                    .ifPresent(result -> FastReassignmentObservability.logClose(
-                        result.correlation(), result.prepareResult()));
+                    .ifPresent(result -> LOGGER.info(
+                        "FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result=success reason={}",
+                        result.correlation().topicId(), result.correlation().partitionId(),
+                        result.correlation().metaStreamHandoffEndOffset(),
+                        result.prepareResult().reason().logValue()));
             }));
     }
 
@@ -261,7 +264,7 @@ public class MetaStream implements Stream {
         if (preparedCloseFuture != null) {
             return preparedCloseFuture;
         }
-        if (!fastClose || !fastReassignmentManager.isSourceCloseArmed(topicId, partitionId)) {
+        if (!fastClose) {
             freezeWithoutHandoff();
             preparedCloseFuture = CompletableFuture.completedFuture(Optional.empty());
             return preparedCloseFuture;
@@ -273,8 +276,12 @@ public class MetaStream implements Stream {
                 .thenApply(result -> {
                     Optional<PreparedClose> prepared = result.map(outcome ->
                         new PreparedClose(partitionHandoff.key(), outcome));
-                    prepared.ifPresent(sourceClose -> FastReassignmentObservability.logPrepare(
-                        sourceClose.correlation(), sourceClose.prepareResult()));
+                    prepared.ifPresent(sourceClose -> LOGGER.info(
+                        "FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} result={} reason={}",
+                        sourceClose.correlation().topicId(), sourceClose.correlation().partitionId(),
+                        sourceClose.correlation().metaStreamHandoffEndOffset(),
+                        sourceClose.prepareResult().prepared() ? "success" : "fallback",
+                        sourceClose.prepareResult().reason().logValue()));
                     return prepared;
                 });
         });
@@ -342,11 +349,31 @@ public class MetaStream implements Stream {
     }
 
     /**
-     * Replay meta stream and return a map of meta keyValues. KeyValues will be cached in metaCache.
+     * Replays MetaStream metadata, using an exact prepared handoff when available and otherwise reading ObjectStorage.
+     * A consumed handoff is published atomically; any handoff replay failure falls back before publishing state.
      *
-     * @return meta keyValues map
+     * @return decoded metadata cached by this MetaStream
+     * @throws IOException when authoritative ObjectStorage replay fails
      */
-    public synchronized Map<String, Object> replay() throws IOException {
+    public Map<String, Object> replay() throws IOException {
+        long handoffEndOffset = nextOffset();
+        PartitionHandoff.Key correlation = new PartitionHandoff.Key(topicId, partitionId, handoffEndOffset);
+        Optional<PartitionHandoff> handoff = fastReassignmentManager.take(correlation);
+        if (handoff.isPresent()) {
+            try {
+                Map<String, Object> metadata = replay(handoff.get().metaStreamHandoff());
+                LOGGER.info("FAST_REASSIGNMENT_OPEN topicId={} partitionId={} handoffEndOffset={} result=handoff",
+                    correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset());
+                return metadata;
+            } catch (RuntimeException exception) {
+                LOGGER.warn("{} failed to replay prepared MetaStream handoff; falling back to ObjectStorage",
+                    logIdent, exception);
+            }
+        }
+        return replayFromObjectStorage();
+    }
+
+    private synchronized Map<String, Object> replayFromObjectStorage() throws IOException {
         ensureOpen("replay");
         replayDone = false;
         metaCache.clear();
@@ -427,33 +454,6 @@ public class MetaStream implements Stream {
         metaCache = new ConcurrentHashMap<>(temporaryCache);
         replayDone = true;
         return metadata;
-    }
-
-    /**
-     * Recovers MetaStream metadata after Controller-authorized open.
-     *
-     * <p>After Controller-authorized open, recovery destructively consumes the exact prepared handoff. A hit is
-     * published atomically and emits the OPEN marker; every miss or replay failure follows the historical
-     * ObjectStorage replay path without a fast-reassignment marker.
-     *
-     * @return decoded recovered metadata
-     * @throws IOException when authoritative ObjectStorage replay fails
-     */
-    public Map<String, Object> recover() throws IOException {
-        long handoffEndOffset = nextOffset();
-        PartitionHandoff.Key correlation = new PartitionHandoff.Key(topicId, partitionId, handoffEndOffset);
-        Optional<PartitionHandoff> handoff = fastReassignmentManager.take(correlation);
-        if (handoff.isPresent()) {
-            try {
-                Map<String, Object> metadata = replay(handoff.get().metaStreamHandoff());
-                FastReassignmentObservability.logOpen(correlation);
-                return metadata;
-            } catch (RuntimeException exception) {
-                LOGGER.warn("{} failed to replay prepared MetaStream handoff; falling back to ObjectStorage",
-                    logIdent, exception);
-            }
-        }
-        return replay();
     }
 
     public Optional<ByteBuffer> get(String key) {

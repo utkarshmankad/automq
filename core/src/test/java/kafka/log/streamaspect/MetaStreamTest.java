@@ -227,8 +227,7 @@ public class MetaStreamTest {
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
             prepareAttempts.incrementAndGet();
             return CompletableFuture.completedFuture(true);
-        }, ignored -> new Node(2, "target", 9092));
-        manager.armSourceClose(Uuid.ZERO_UUID, 0, 2);
+        }, (topicId, partitionId) -> new Node(2, "target", 9092));
         MetaStream metaStream = new MetaStream(
             innerStream, scheduler, "test", Uuid.ZERO_UUID, 0, manager);
 

@@ -21,7 +21,6 @@ package kafka.log.streamaspect;
 
 import io.netty.util.concurrent.FastThreadLocal;
 
-/** Thread-confined hints set by the broker lifecycle caller and cleared in the same stack frame. */
 public class OpenHint {
     public static final FastThreadLocal<Boolean> SNAPSHOT_READ = new FastThreadLocal<>() {
         @Override

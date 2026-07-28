@@ -18,14 +18,21 @@
  */
 package kafka.log.streamaspect;
 
+import kafka.server.MetadataCache;
+
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.message.UpdateMetadataRequestData.UpdateMetadataPartitionState;
+import org.apache.kafka.common.network.ListenerName;
+import org.apache.kafka.metadata.BrokerRegistration;
+import org.apache.kafka.server.common.automq.AutoMQVersion;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -34,6 +41,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Verifies the manager's prepare, atomic staging, destructive take, and lifecycle cleanup boundary. */
 @Tag("S3Unit")
@@ -66,7 +75,35 @@ public class FastPartitionReassignmentManagerTest {
 
         assertEquals(1, attempts.get());
         assertFalse(result.prepared());
-        assertEquals(FastReassignmentObservability.FallbackReason.PREPARE_FAILURE, result.fallbackReason());
+        assertEquals(PartitionHandoffPreparer.PrepareResult.Reason.PREPARE_FAILURE, result.reason());
+    }
+
+    /** Given V6 metadata has one healthy remote replica, source prepare derives that broker without caller state. */
+    @Test
+    public void testPrepareSourceCloseResolvesTargetFromMetadataCache() {
+        Uuid topicId = Uuid.randomUuid();
+        ListenerName listenerName = new ListenerName("INTERNAL");
+        Node target = new Node(2, "target", 9092);
+        MetadataCache metadataCache = mock(MetadataCache.class);
+        when(metadataCache.autoMQVersion()).thenReturn(AutoMQVersion.V6);
+        when(metadataCache.topicIdsToNames()).thenReturn(Map.of(topicId, "topic"));
+        when(metadataCache.getPartitionInfo("topic", 0)).thenReturn(scala.Option.apply(
+            new UpdateMetadataPartitionState().setReplicas(List.of(2))));
+        when(metadataCache.getNode(2)).thenReturn(new BrokerRegistration.Builder()
+            .setId(2)
+            .setEpoch(1L)
+            .setIncarnationId(Uuid.randomUuid())
+            .build());
+        when(metadataCache.getAliveBrokerNode(2, listenerName)).thenReturn(scala.Option.apply(target));
+        AtomicInteger attempts = new AtomicInteger();
+        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((node, handoff) -> {
+            assertEquals(target, node);
+            attempts.incrementAndGet();
+            return CompletableFuture.completedFuture(true);
+        }, metadataCache, listenerName, 1);
+
+        assertTrue(manager.prepareSourceClose(handoff(topicId, 0, 10)).join().orElseThrow().prepared());
+        assertEquals(1, attempts.get());
     }
 
     /** Given broker lifecycle cleanup runs, staged hints are discarded and the owned scheduler stops. */
@@ -86,8 +123,12 @@ public class FastPartitionReassignmentManagerTest {
     }
 
     private static PartitionHandoff handoff(int partitionId, long endOffset) {
+        return handoff(Uuid.ZERO_UUID, partitionId, endOffset);
+    }
+
+    private static PartitionHandoff handoff(Uuid topicId, int partitionId, long endOffset) {
         MetaKeyValue keyValue = MetaKeyValue.of("unknown", ByteBuffer.wrap(new byte[] {1, 2, 3}));
-        return new PartitionHandoff(Uuid.ZERO_UUID, partitionId, new MetaStreamHandoff(endOffset,
+        return new PartitionHandoff(topicId, partitionId, new MetaStreamHandoff(endOffset,
             List.of(new MetaStreamHandoffRecord(endOffset - 1, MetaKeyValue.encode(keyValue)))));
     }
 }

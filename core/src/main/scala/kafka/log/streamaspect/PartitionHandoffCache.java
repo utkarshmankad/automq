@@ -21,8 +21,6 @@ package kafka.log.streamaspect;
 import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
-import com.google.common.cache.RemovalCause;
-import com.google.common.cache.RemovalNotification;
 import com.google.common.cache.Weigher;
 
 import java.time.Duration;
@@ -43,7 +41,6 @@ public final class PartitionHandoffCache {
 
     private final long maximumWeight;
     private final Cache<PartitionHandoff.Key, PartitionHandoff> cache;
-    private final Cache<PartitionHandoff.Key, FastReassignmentObservability.FallbackReason> recentRemovals;
 
     /**
      * Creates a cache with the 256 MiB default weight and 30-second expiry after write.
@@ -67,11 +64,6 @@ public final class PartitionHandoffCache {
             throw new IllegalArgumentException("expiry must be positive");
         }
         this.maximumWeight = maximumWeight;
-        this.recentRemovals = CacheBuilder.newBuilder()
-            .maximumSize(10_000)
-            .expireAfterWrite(expiry.toNanos(), TimeUnit.NANOSECONDS)
-            .ticker(ticker)
-            .build();
         this.cache = CacheBuilder.newBuilder()
             .concurrencyLevel(1)
             .maximumWeight(maximumWeight)
@@ -79,7 +71,6 @@ public final class PartitionHandoffCache {
                 (key, handoff) -> handoff.encodedSize())
             .expireAfterWrite(expiry.toNanos(), TimeUnit.NANOSECONDS)
             .ticker(ticker)
-            .removalListener(this::recordRemoval)
             .build();
     }
 
@@ -118,28 +109,13 @@ public final class PartitionHandoffCache {
      * @return the consumed handoff or empty on miss, expiry, or eviction
      */
     public synchronized Optional<PartitionHandoff> take(PartitionHandoff.Key key) {
-        return takeResult(key).handoff();
-    }
-
-    /**
-     * Removes and returns the exact handoff entry together with a stable fallback reason on miss.
-     *
-     * @param key exact topic, partition, and handoff-end identity
-     * @return consumed handoff or the reason it was unavailable
-     */
-    public synchronized TakeResult takeResult(PartitionHandoff.Key key) {
         PartitionHandoff handoff = cache.getIfPresent(key);
         cache.cleanUp();
         if (handoff != null) {
             cache.invalidate(key);
             cache.cleanUp();
-            recentRemovals.invalidate(key);
-            return TakeResult.hit(handoff);
         }
-        FastReassignmentObservability.FallbackReason reason =
-            Optional.ofNullable(recentRemovals.asMap().remove(key))
-                .orElse(FastReassignmentObservability.FallbackReason.CACHE_MISS);
-        return TakeResult.miss(reason);
+        return Optional.ofNullable(handoff);
     }
 
     /**
@@ -148,55 +124,5 @@ public final class PartitionHandoffCache {
     public synchronized void clear() {
         cache.invalidateAll();
         cache.cleanUp();
-        recentRemovals.invalidateAll();
-    }
-
-    private void recordRemoval(RemovalNotification<PartitionHandoff.Key, PartitionHandoff> notification) {
-        FastReassignmentObservability.FallbackReason reason = removalReason(notification.getCause());
-        if (reason != null) {
-            recentRemovals.put(notification.getKey(), reason);
-        }
-    }
-
-    private static FastReassignmentObservability.FallbackReason removalReason(RemovalCause cause) {
-        if (cause == RemovalCause.EXPIRED) {
-            return FastReassignmentObservability.FallbackReason.CACHE_EXPIRED;
-        }
-        if (cause == RemovalCause.SIZE) {
-            return FastReassignmentObservability.FallbackReason.CACHE_SIZE_EVICTED;
-        }
-        return null;
-    }
-
-    /** Public destructive-lookup result used by the target open path. */
-    public static final class TakeResult {
-        private final Optional<PartitionHandoff> handoff;
-        private final FastReassignmentObservability.FallbackReason reason;
-
-        private TakeResult(
-            Optional<PartitionHandoff> handoff,
-            FastReassignmentObservability.FallbackReason reason
-        ) {
-            this.handoff = handoff;
-            this.reason = reason;
-        }
-
-        private static TakeResult hit(PartitionHandoff handoff) {
-            return new TakeResult(Optional.of(handoff), FastReassignmentObservability.FallbackReason.NONE);
-        }
-
-        private static TakeResult miss(FastReassignmentObservability.FallbackReason reason) {
-            return new TakeResult(Optional.empty(), reason);
-        }
-
-        /** Returns the consumed handoff, if present. */
-        public Optional<PartitionHandoff> handoff() {
-            return handoff;
-        }
-
-        /** Returns {@code NONE} for a hit or the stable fallback reason for a miss. */
-        public FastReassignmentObservability.FallbackReason reason() {
-            return reason;
-        }
     }
 }

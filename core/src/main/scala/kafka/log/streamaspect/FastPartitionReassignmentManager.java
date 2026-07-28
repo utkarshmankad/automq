@@ -19,17 +19,21 @@
 package kafka.log.streamaspect;
 
 import kafka.automq.zerozone.AsyncSender;
+import kafka.server.MetadataCache;
 
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.common.message.UpdateMetadataRequestData.UpdateMetadataPartitionState;
+import org.apache.kafka.common.network.ListenerName;
+import org.apache.kafka.metadata.BrokerRegistration;
 
 import java.util.Collection;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.IntFunction;
+
+import scala.Option;
 
 /**
  * Owns all process-local fast partition reassignment resources for one broker lifecycle.
@@ -47,8 +51,7 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
     private final PartitionHandoffCache cache;
     private final AsyncSender networkSender;
     private final ScheduledExecutorService scheduler;
-    private final IntFunction<Node> targetResolver;
-    private final ConcurrentHashMap<SourceKey, SourceClosePlan> sourceClosePlans = new ConcurrentHashMap<>();
+    private final TargetResolver targetResolver;
     private final AtomicBoolean closed = new AtomicBoolean();
 
     /**
@@ -60,17 +63,26 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
         this(preparer, new PartitionHandoffCache(), null, null, null);
     }
 
+    FastPartitionReassignmentManager(PartitionHandoffPreparer preparer, TargetResolver targetResolver) {
+        this(preparer, new PartitionHandoffCache(), null, null, targetResolver);
+    }
+
     /**
-     * Creates a manager with broker-id resolution for source-close handoffs.
+     * Creates a manager that derives the current healthy singleton target from broker metadata.
      *
      * @param preparer one-attempt prepare boundary
-     * @param targetResolver resolves an armed target broker id to its current network node
+     * @param metadataCache current broker metadata
+     * @param listenerName inter-broker listener
+     * @param brokerId local broker id
      */
     public FastPartitionReassignmentManager(
         PartitionHandoffPreparer preparer,
-        IntFunction<Node> targetResolver
+        MetadataCache metadataCache,
+        ListenerName listenerName,
+        int brokerId
     ) {
-        this(preparer, new PartitionHandoffCache(), null, null, targetResolver);
+        this(preparer, new PartitionHandoffCache(), null, null,
+            (topicId, partitionId) -> resolveTarget(metadataCache, listenerName, brokerId, topicId, partitionId));
     }
 
     FastPartitionReassignmentManager(
@@ -78,7 +90,20 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
         PartitionHandoffCache cache,
         AsyncSender networkSender,
         ScheduledExecutorService scheduler,
-        IntFunction<Node> targetResolver
+        MetadataCache metadataCache,
+        ListenerName listenerName,
+        int brokerId
+    ) {
+        this(preparer, cache, networkSender, scheduler,
+            (topicId, partitionId) -> resolveTarget(metadataCache, listenerName, brokerId, topicId, partitionId));
+    }
+
+    FastPartitionReassignmentManager(
+        PartitionHandoffPreparer preparer,
+        PartitionHandoffCache cache,
+        AsyncSender networkSender,
+        ScheduledExecutorService scheduler,
+        TargetResolver targetResolver
     ) {
         this.preparer = preparer;
         this.cache = cache;
@@ -125,37 +150,25 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
         }
     }
 
-    /** Arms or replaces the next source close for one partition. */
-    public void armSourceClose(Uuid topicId, int partitionId, int targetBrokerId) {
-        if (!closed.get()) {
-            sourceClosePlans.put(new SourceKey(topicId, partitionId), new SourceClosePlan(targetBrokerId));
-        }
-    }
-
-    boolean isSourceCloseArmed(Uuid topicId, int partitionId) {
-        return !closed.get() && sourceClosePlans.containsKey(new SourceKey(topicId, partitionId));
-    }
-
     /**
-     * Destructively consumes an armed source-close plan and performs its single prepare attempt.
+     * Derives the current healthy reassignment target and performs its single prepare attempt.
      *
      * @return empty for an ordinary close, otherwise the memoizable fast-close outcome
      */
     CompletableFuture<Optional<PartitionHandoffPreparer.PrepareResult>> prepareSourceClose(PartitionHandoff handoff) {
-        SourceKey sourceKey = new SourceKey(handoff.key().topicId(), handoff.key().partitionId());
-        SourceClosePlan plan = sourceClosePlans.remove(sourceKey);
-        if (plan == null) {
+        if (closed.get() || targetResolver == null) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         Node target;
         try {
-            target = targetResolver == null ? null : targetResolver.apply(plan.targetBrokerId);
+            target = targetResolver.resolve(handoff.key().topicId(), handoff.key().partitionId());
         } catch (RuntimeException exception) {
             target = null;
         }
-        CompletableFuture<PartitionHandoffPreparer.PrepareResult> prepareFuture = target == null
-            ? CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.failure())
-            : prepare(target, handoff);
+        if (target == null) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        CompletableFuture<PartitionHandoffPreparer.PrepareResult> prepareFuture = prepare(target, handoff);
         return prepareFuture.handle((result, exception) -> {
             PartitionHandoffPreparer.PrepareResult outcome = exception == null && result != null
                 ? result : PartitionHandoffPreparer.PrepareResult.failure();
@@ -201,7 +214,6 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
             return;
         }
         cache.clear();
-        sourceClosePlans.clear();
         if (networkSender != null) {
             networkSender.close();
         }
@@ -210,39 +222,39 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
         }
     }
 
-    private static final class SourceClosePlan {
-        private final int targetBrokerId;
-
-        private SourceClosePlan(int targetBrokerId) {
-            this.targetBrokerId = targetBrokerId;
+    private static Node resolveTarget(
+        MetadataCache metadataCache,
+        ListenerName listenerName,
+        int brokerId,
+        Uuid topicId,
+        int partitionId
+    ) {
+        if (metadataCache == null || !metadataCache.autoMQVersion().isFastPartitionReassignmentSupported()) {
+            return null;
         }
+        String topicName = metadataCache.topicIdsToNames().get(topicId);
+        if (topicName == null) {
+            return null;
+        }
+        Option<UpdateMetadataPartitionState> partition = metadataCache.getPartitionInfo(topicName, partitionId);
+        if (partition.isEmpty() || partition.get().replicas().size() != 1) {
+            return null;
+        }
+        int targetBrokerId = partition.get().replicas().get(0);
+        if (targetBrokerId == brokerId) {
+            return null;
+        }
+        BrokerRegistration registration = metadataCache.getNode(targetBrokerId);
+        if (registration == null || registration.fenced() || registration.inControlledShutdown()) {
+            return null;
+        }
+        Option<Node> target = metadataCache.getAliveBrokerNode(targetBrokerId, listenerName);
+        return target.isDefined() ? target.get() : null;
     }
 
-    private static final class SourceKey {
-        private final Uuid topicId;
-        private final int partitionId;
-
-        private SourceKey(Uuid topicId, int partitionId) {
-            this.topicId = topicId;
-            this.partitionId = partitionId;
-        }
-
-        @Override
-        public boolean equals(Object object) {
-            if (this == object) {
-                return true;
-            }
-            if (!(object instanceof SourceKey)) {
-                return false;
-            }
-            SourceKey that = (SourceKey) object;
-            return partitionId == that.partitionId && topicId.equals(that.topicId);
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * topicId.hashCode() + partitionId;
-        }
+    @FunctionalInterface
+    interface TargetResolver {
+        Node resolve(Uuid topicId, int partitionId);
     }
 
 }

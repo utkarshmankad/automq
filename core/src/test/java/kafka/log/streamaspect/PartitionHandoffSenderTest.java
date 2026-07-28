@@ -85,7 +85,7 @@ public class PartitionHandoffSenderTest {
         PartitionHandoffPreparer.PrepareResult result = sender.prepareOutcome(node(1), handoff).join();
 
         assertFalse(result.prepared());
-        assertEquals(FastReassignmentObservability.FallbackReason.HANDOFF_TOO_LARGE, result.fallbackReason());
+        assertEquals(PartitionHandoffPreparer.PrepareResult.Reason.HANDOFF_TOO_LARGE, result.reason());
         assertEquals(0, network.requests.size());
     }
 
@@ -244,7 +244,7 @@ public class PartitionHandoffSenderTest {
         scheduler.runNext(100, TimeUnit.MILLISECONDS);
 
         assertFalse(result.join().prepared());
-        assertEquals(FastReassignmentObservability.FallbackReason.PREPARE_TIMEOUT, result.join().fallbackReason());
+        assertEquals(PartitionHandoffPreparer.PrepareResult.Reason.PREPARE_TIMEOUT, result.join().reason());
     }
 
     private static Node node(int id) {

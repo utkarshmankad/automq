@@ -97,8 +97,8 @@ import static com.automq.stream.s3.ByteBufAlloc.ENCODE_RECORD;
  * Owns the broker-local WAL, upload pipeline, and read caches for shared stream storage.
  *
  * <p>Shutdown establishes the append admission boundary, drains every append accepted before that boundary through
- * object commit and WAL trim, and only then closes the WAL and executors. Concurrent shutdown callers observe the
- * same completion or failure, and a drain failure leaves the WAL open for recovery.
+ * object commit and WAL trim, and only then closes the WAL and executors. A drain failure leaves the WAL open for
+ * recovery.
  */
 public class S3Storage implements Storage {
     private static final Logger LOGGER = LoggerFactory.getLogger(S3Storage.class);
@@ -193,7 +193,6 @@ public class S3Storage implements Storage {
     private final AtomicLong pendingUploadBytes = new AtomicLong(0L);
     private final Object lifecycleLock = new Object();
     private boolean shutdownStarted = false;
-    private final CompletableFuture<Void> shutdownFuture = new CompletableFuture<>();
     private final List<CompletableFuture<Void>> pendingAppends = new CopyOnWriteArrayList<>();
 
     @SuppressWarnings("this-escape")
@@ -324,47 +323,34 @@ public class S3Storage implements Storage {
     /**
      * Rejects new appends and drains accepted WAL work without a storage-local timeout.
      *
-     * <p>The first caller owns teardown. Concurrent callers wait for its result. If append drain, object upload,
-     * object commit, or WAL trim fails, teardown fails before closing the WAL so a later broker recovery can replay
-     * the preserved input.
+     * <p>If append drain, object upload, object commit, or WAL trim fails, teardown fails before closing the WAL so a
+     * later broker recovery can replay the preserved input.
      */
     @Override
     public void shutdown() {
-        boolean shutdownOwner;
         synchronized (lifecycleLock) {
-            shutdownOwner = !shutdownStarted;
             shutdownStarted = true;
         }
-        if (!shutdownOwner) {
-            shutdownFuture.join();
-            return;
-        }
-        try {
-            drainBackoffTask.cancel(false);
-            while (!backoffRecords.isEmpty()) {
-                forceUpload().join();
-                delayTrim.flush();
-                WalWriteRequest request = backoffRecords.peek();
-                if (request != null && !append0(request.context, request, true)) {
-                    backoffRecords.poll();
-                }
-            }
-            CompletableFuture.allOf(pendingAppends.toArray(new CompletableFuture[0])).join();
+        drainBackoffTask.cancel(false);
+        while (!backoffRecords.isEmpty()) {
             forceUpload().join();
-            delayTrim.close();
-            deltaWAL.shutdownGracefully();
-
-            uploadWALExecutor.shutdown();
-            awaitTermination(uploadWALExecutor);
-            backgroundExecutor.shutdownNow();
-            awaitTermination(backgroundExecutor);
-            for (EventLoop executor : callbackExecutors) {
-                executor.shutdownGracefully().join();
+            delayTrim.flush();
+            WalWriteRequest request = backoffRecords.peek();
+            if (request != null && !append0(request.context, request, true)) {
+                backoffRecords.poll();
             }
-            shutdownFuture.complete(null);
-        } catch (RuntimeException | Error ex) {
-            shutdownFuture.completeExceptionally(ex);
-            throw ex;
+        }
+        CompletableFuture.allOf(pendingAppends.toArray(new CompletableFuture[0])).join();
+        forceUpload().join();
+        delayTrim.close();
+        deltaWAL.shutdownGracefully();
+
+        uploadWALExecutor.shutdown();
+        awaitTermination(uploadWALExecutor);
+        backgroundExecutor.shutdownNow();
+        awaitTermination(backgroundExecutor);
+        for (EventLoop executor : callbackExecutors) {
+            executor.shutdownGracefully().join();
         }
     }
 

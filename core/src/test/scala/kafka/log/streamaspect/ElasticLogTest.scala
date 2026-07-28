@@ -263,8 +263,6 @@ class ElasticLogTest {
             config = LogTestUtils.createLogConfig(),
             client = client,
             fastReassignmentManager = manager)
-        armSourceClose(source, manager)
-
         val closeFuture = CompletableFuture.runAsync(() => source.close())
 
         assertTrue(prepared.await(10, TimeUnit.SECONDS))
@@ -301,8 +299,6 @@ class ElasticLogTest {
             config = LogTestUtils.createLogConfig(),
             client = client,
             fastReassignmentManager = manager)
-        armSourceClose(source, manager)
-
         val closeFuture = CompletableFuture.runAsync(() => {
             closeThread.set(Thread.currentThread())
             source.close()
@@ -341,8 +337,6 @@ class ElasticLogTest {
             config = LogTestUtils.createLogConfig(),
             client = client,
             fastReassignmentManager = manager)
-        armSourceClose(source, manager)
-
         failAppendOnce.set(true)
         source.close()
         assertEquals(0, attempts.get())
@@ -369,8 +363,6 @@ class ElasticLogTest {
             config = LogTestUtils.createLogConfig(),
             client = client,
             fastReassignmentManager = manager)
-        armSourceClose(source, manager)
-
         source.close()
 
         assertEquals(1, attempts.get())
@@ -398,10 +390,7 @@ class ElasticLogTest {
             config = LogTestUtils.createLogConfig(),
             client = client,
             fastReassignmentManager = manager)
-        armSourceClose(source, manager)
-
-        assertThrows(classOf[Throwable], () =>
-            source.close())
+        source.close()
         source.close()
 
         assertEquals(1, attempts.get())
@@ -454,7 +443,6 @@ class ElasticLogTest {
         appendRecords(List(new SimpleRecord("source-0".getBytes), new SimpleRecord("source-1".getBytes)), source)
         val sourceTail = source.logEndOffset
 
-        armSourceClose(source, manager, topicId)
         source.close()
 
         val handoff = prepared.get()
@@ -509,7 +497,6 @@ class ElasticLogTest {
             fastReassignmentManager = manager)
 
         try {
-            armSourceClose(source, manager, topicId)
             source.close()
             val handoff = prepared.get()
             val targetParent = Files.createTempDirectory(tmpDir.toPath, "marker-target").toFile
@@ -608,8 +595,6 @@ class ElasticLogTest {
             topicId = topicId, fastReassignmentManager = timedOutManager)
 
         try {
-            armSourceClose(failedSource, failedManager, topicId)
-            armSourceClose(timedOutSource, timedOutManager, topicId)
             failedSource.close()
             timedOutSource.close()
 
@@ -1328,12 +1313,7 @@ class ElasticLogTest {
         cache: PartitionHandoffCache = new PartitionHandoffCache()
     ): FastPartitionReassignmentManager =
         new FastPartitionReassignmentManager(preparer, cache, null, null,
-            _ => new Node(2, "target", 9092))
-
-    private def armSourceClose(source: ElasticLog,
-        manager: FastPartitionReassignmentManager,
-        topicId: Uuid = Uuid.ZERO_UUID): Unit =
-        manager.armSourceClose(topicId, source.topicPartition.partition(), 2)
+            (_, _) => new Node(2, "target", 9092))
 
     private def registerMetaStream(client: MemoryClient,
         partition: TopicPartition,

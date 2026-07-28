@@ -215,8 +215,6 @@ class ElasticUnifiedLog(_logStartOffset: Long,
             }
             // flush all inflight data/index
             flush(true)
-        }
-        lock synchronized {
             elasticLog.close()
         }
         elasticLog.isMemoryMappedBufferClosed = true

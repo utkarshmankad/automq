@@ -1,15 +1,13 @@
 package unit.kafka.server.streamaspect
 
 import com.google.common.util.concurrent.MoreExecutors
-import com.automq.stream.api.{CreateStreamOptions, OpenStreamOptions, Stream, StreamClient}
 import kafka.automq.AutoMQConfig
 import kafka.cluster.{BrokerEndPoint, Partition}
 import kafka.log.remote.RemoteLogManager
-import kafka.log.streamaspect.{ElasticLogManager, FastPartitionReassignmentManager, MemoryClient, PartitionHandoff, PartitionHandoffPreparer}
+import kafka.log.streamaspect.ElasticLogManager
 import kafka.log.{LocalLog, LogLoader, LogManager, UnifiedLog}
 import kafka.server.QuotaFactory.QuotaManagers
 import kafka.server._
-import kafka.server.checkpoints.OffsetCheckpoints
 import kafka.server.epoch.util.MockBlockingSender
 import kafka.server.streamaspect.ElasticReplicaManager
 import kafka.utils.{Pool, TestUtils}
@@ -17,25 +15,21 @@ import kafka.zk.KafkaZkClient
 import org.apache.kafka.clients.FetchSessionHandler
 import org.apache.kafka.common.config.TopicConfig
 import org.apache.kafka.common.es.ElasticStreamSwitch
-import org.apache.kafka.common.message.LeaderAndIsrRequestData.LeaderAndIsrPartitionState
 import org.apache.kafka.common.message.OffsetForLeaderEpochResponseData.EpochEndOffset
-import org.apache.kafka.common.metadata.{PartitionChangeRecord, PartitionRecord, TopicRecord}
 import org.apache.kafka.common.metrics.Metrics
 import org.apache.kafka.common.network.ListenerName
 import org.apache.kafka.common.protocol.Errors
 import org.apache.kafka.common.requests.FetchRequest
 import org.apache.kafka.common.utils.{LogContext, Time}
 import org.apache.kafka.common.{DirectoryId, Node, TopicPartition, Uuid}
-import org.apache.kafka.image._
-import org.apache.kafka.metadata.migration.ZkMigrationState
 import org.apache.kafka.metadata.properties.{MetaProperties, MetaPropertiesEnsemble, MetaPropertiesVersion, PropertiesUtils}
 import org.apache.kafka.server.common.automq.AutoMQVersion
-import org.apache.kafka.server.common.{DirectoryEventHandler, MetadataVersion, OffsetAndEpoch}
+import org.apache.kafka.server.common.{DirectoryEventHandler, OffsetAndEpoch}
 import org.apache.kafka.server.log.remote.storage.RemoteLogManagerConfig
 import org.apache.kafka.server.util.timer.MockTimer
 import org.apache.kafka.server.util.{MockScheduler, Scheduler}
 import org.apache.kafka.storage.internals.log._
-import org.junit.jupiter.api.Assertions.{assertEquals, assertNotNull, assertThrows}
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.{BeforeEach, Disabled, Tag, Test, Timeout}
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
@@ -43,14 +37,14 @@ import org.mockito.ArgumentMatchers
 import org.mockito.ArgumentMatchers.{any, anyString}
 import org.mockito.Mockito.{mock, when}
 
-import java.io.{File, IOException}
+import java.io.File
 import java.nio.file.Files
-import java.util.{Collections, Properties}
-import java.util.concurrent.{CompletableFuture, CountDownLatch}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
+import java.util.Properties
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.{Map, Seq}
 import scala.compat.java8.OptionConverters.RichOptionForJava8
-import scala.jdk.CollectionConverters.{MapHasAsJava, PropertiesHasAsScala, SeqHasAsJava}
+import scala.jdk.CollectionConverters.{MapHasAsJava, PropertiesHasAsScala}
 
 @Timeout(60)
 @Tag("S3Unit")
@@ -77,138 +71,6 @@ class ElasticReplicaManagerTest extends ReplicaManagerTest {
     ElasticStreamSwitch.setSwitch(true)
     ElasticLogManager.enable(true)
     ElasticLogManager.init(config, "clusterId", null)
-  }
-
-  /**
-   * A normal single-replica reassignment removes the source through a singleton-target transition whose leader is
-   * either temporarily absent or already elected. Verify the public metadata-delta seam carries both forms into the
-   * graceful source handoff path.
-   */
-  @ParameterizedTest
-  @ValueSource(ints = Array(-1, 2))
-  def testCompletingSingleReplicaReassignmentActivatesGracefulClose(newLeader: Int): Unit = {
-    val sourceId = config.nodeId
-    val targetId = 2
-    val tp = new TopicPartition("graceful-reassignment", 0)
-    val topicId = Uuid.randomUuid()
-    val prepared = new AtomicReference[PartitionHandoff]()
-    val prepareAttempts = new AtomicLong()
-    val preparer = new PartitionHandoffPreparer {
-      override def prepare(target: Node, handoff: PartitionHandoff): CompletableFuture[java.lang.Boolean] = {
-        prepareAttempts.incrementAndGet()
-        prepared.set(handoff)
-        CompletableFuture.completedFuture(true)
-      }
-    }
-    ElasticLogManager.instance().foreach(_.shutdownNow())
-    val handoffManager = new ElasticLogManager(new FailCloseOnceMemoryClient(), kafka.log.streamaspect.OpenStreamChecker.NOOP,
-      new FastPartitionReassignmentManager(preparer))
-    ElasticLogManager.INSTANCE = Some(handoffManager)
-    handoffManager.startup()
-    val replicaManager = setupReplicaManagerWithMockedPurgatories(
-      new MockTimer(time), brokerId = sourceId, aliveBrokerIds = Seq(sourceId, targetId), enableRemoteStorage = false)
-
-    try {
-      val checkpoints = mock(classOf[OffsetCheckpoints])
-      when(checkpoints.fetch(anyString, any[TopicPartition])).thenReturn(None)
-      val partition = replicaManager.createPartition(tp)
-      partition.makeLeader(new LeaderAndIsrPartitionState()
-        .setTopicName(tp.topic())
-        .setPartitionIndex(tp.partition())
-        .setControllerEpoch(0)
-        .setLeader(sourceId)
-        .setLeaderEpoch(0)
-        .setIsr(Seq[Integer](sourceId, targetId).asJava)
-        .setPartitionEpoch(0)
-        .setReplicas(Seq[Integer](targetId, sourceId).asJava)
-        .setIsNew(true), checkpoints, Some(topicId))
-
-      val transitionDelta = new TopicsDelta(TopicsImage.EMPTY)
-      transitionDelta.replay(new TopicRecord().setName(tp.topic()).setTopicId(topicId))
-      transitionDelta.replay(new PartitionRecord()
-        .setTopicId(topicId)
-        .setPartitionId(tp.partition())
-        .setReplicas(Seq[Integer](targetId, sourceId).asJava)
-        .setIsr(Seq[Integer](sourceId, targetId).asJava)
-        .setRemovingReplicas(Seq[Integer](sourceId).asJava)
-        .setAddingReplicas(Seq[Integer](targetId).asJava)
-        .setLeader(sourceId)
-        .setLeaderEpoch(0)
-        .setPartitionEpoch(0))
-      val transitionImage = transitionDelta.apply()
-      val completionDelta = new TopicsDelta(transitionImage)
-      completionDelta.replay(new PartitionChangeRecord()
-        .setTopicId(topicId)
-        .setPartitionId(tp.partition())
-        .setReplicas(Seq[Integer](targetId).asJava)
-        .setIsr(Seq[Integer](targetId).asJava)
-        .setRemovingReplicas(Collections.emptyList())
-        .setAddingReplicas(Collections.emptyList())
-        .setLeader(newLeader))
-
-      val finalImage = metadataImage(completionDelta.apply(), AutoMQVersion.V6)
-      assertThrows(classOf[Throwable], () =>
-        replicaManager.asyncApplyDelta(completionDelta, finalImage, _ => {}).get())
-      assertEquals(HostedPartition.Online(partition), replicaManager.getPartition(tp))
-
-      replicaManager.asyncApplyDelta(completionDelta, finalImage, _ => {}).get()
-
-      assertNotNull(prepared.get())
-      assertEquals(1L, prepareAttempts.get())
-      assertEquals(topicId, prepared.get().topicId())
-      assertEquals(tp.partition(), prepared.get().partitionId())
-    } finally {
-      replicaManager.shutdown(checkpointHW = false)
-      handoffManager.shutdownNow()
-    }
-  }
-
-  private def metadataImage(topics: TopicsImage, version: AutoMQVersion): MetadataImage = {
-    val features = new FeaturesImage(
-      Collections.singletonMap(AutoMQVersion.FEATURE_NAME, Short.box(version.featureLevel())),
-      MetadataVersion.latestProduction(), ZkMigrationState.NONE)
-    new MetadataImage(
-      new MetadataProvenance(100L, 10, 1000L),
-      features,
-      ClusterImageTest.IMAGE1,
-      topics,
-      ConfigurationsImage.EMPTY,
-      ClientQuotasImage.EMPTY,
-      ProducerIdsImage.EMPTY,
-      AclsImage.EMPTY,
-      ScramImage.EMPTY,
-      DelegationTokenImage.EMPTY,
-      S3StreamsMetadataImage.EMPTY,
-      S3ObjectsImage.EMPTY,
-      KVImage.EMPTY)
-  }
-
-  private class FailCloseOnceMemoryClient extends MemoryClient {
-    private val failCloseOnce = new AtomicBoolean(true)
-    private val streamId = new AtomicLong()
-    private val client = new StreamClient {
-      override def createAndOpenStream(options: CreateStreamOptions): CompletableFuture[Stream] =
-        CompletableFuture.completedFuture(new FailCloseOnceStream(streamId.incrementAndGet()))
-
-      override def openStream(id: Long, options: OpenStreamOptions): CompletableFuture[Stream] =
-        CompletableFuture.completedFuture(new FailCloseOnceStream(id))
-
-      override def getStream(id: Long): java.util.Optional[Stream] = java.util.Optional.empty()
-
-      override def shutdown(): Unit = {}
-    }
-
-    override def streamClient(): StreamClient = client
-
-    private class FailCloseOnceStream(id: Long) extends MemoryClient.StreamImpl(id) {
-      override def close(): CompletableFuture[Void] = {
-        if (failCloseOnce.compareAndSet(true, false)) {
-          CompletableFuture.failedFuture(new IOException("stream close failed once"))
-        } else {
-          CompletableFuture.completedFuture(null)
-        }
-      }
-    }
   }
 
   override protected def setUpReplicaManager(config: KafkaConfig,

@@ -20,6 +20,7 @@ package kafka.log.streamaspect;
 
 import org.apache.kafka.common.Node;
 
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -39,20 +40,20 @@ public interface PartitionHandoffPreparer {
     /** Stable source-side outcome of the optional prepare attempt. */
     final class PrepareResult {
         private static final PrepareResult SUCCESS =
-            new PrepareResult(true, FastReassignmentObservability.FallbackReason.NONE);
+            new PrepareResult(true, Reason.NONE);
         private static final PrepareResult FAILURE =
-            new PrepareResult(false, FastReassignmentObservability.FallbackReason.PREPARE_FAILURE);
+            new PrepareResult(false, Reason.PREPARE_FAILURE);
         private static final PrepareResult TIMEOUT =
-            new PrepareResult(false, FastReassignmentObservability.FallbackReason.PREPARE_TIMEOUT);
+            new PrepareResult(false, Reason.PREPARE_TIMEOUT);
         private static final PrepareResult TOO_LARGE =
-            new PrepareResult(false, FastReassignmentObservability.FallbackReason.HANDOFF_TOO_LARGE);
+            new PrepareResult(false, Reason.HANDOFF_TOO_LARGE);
 
         private final boolean prepared;
-        private final FastReassignmentObservability.FallbackReason fallbackReason;
+        private final Reason reason;
 
-        private PrepareResult(boolean prepared, FastReassignmentObservability.FallbackReason fallbackReason) {
+        private PrepareResult(boolean prepared, Reason reason) {
             this.prepared = prepared;
-            this.fallbackReason = fallbackReason;
+            this.reason = reason;
         }
 
         /** Returns the successful prepare outcome. */
@@ -81,8 +82,21 @@ public interface PartitionHandoffPreparer {
         }
 
         /** Returns the stable fallback reason, or {@code NONE} on success. */
-        public FastReassignmentObservability.FallbackReason fallbackReason() {
-            return fallbackReason;
+        public Reason reason() {
+            return reason;
+        }
+
+        /** Finite reason values in the stable source lifecycle marker contract. */
+        public enum Reason {
+            NONE,
+            PREPARE_FAILURE,
+            PREPARE_TIMEOUT,
+            HANDOFF_TOO_LARGE;
+
+            /** Returns the lower-snake-case log value. */
+            public String logValue() {
+                return name().toLowerCase(Locale.ROOT);
+            }
         }
     }
 }

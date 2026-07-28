@@ -260,8 +260,7 @@ public class S3StorageTest {
 
     /**
      * Given a fast-closed stream still has WAL data awaiting object commit, when storage shuts down, then shutdown
-     * rejects later appends even with concurrent shutdown callers, waits for the commit, and preserves the WAL until
-     * the drain completes.
+     * rejects later appends, waits for the commit, and preserves the WAL until the drain completes.
      */
     @Test
     public void testShutdownDrainsUploadsBeforeClosingWal() throws Exception {
@@ -276,13 +275,11 @@ public class S3StorageTest {
         verify(objectManager, timeout(1000)).commitStreamSetObject(any());
         assertFalse(shutdownFuture.isDone());
         verify(wal, never()).shutdownGracefully();
-        CompletableFuture<Void> concurrentShutdown = CompletableFuture.runAsync(storage::shutdown);
         CompletableFuture<Void> rejectedAppend = storage.append(newRecord(233L, 11L));
         assertThrows(ExecutionException.class, () -> rejectedAppend.get(1, TimeUnit.SECONDS));
 
         commitFuture.complete(new CommitStreamSetObjectResponse());
         shutdownFuture.get(1, TimeUnit.SECONDS);
-        concurrentShutdown.get(1, TimeUnit.SECONDS);
         verify(wal).shutdownGracefully();
     }
 

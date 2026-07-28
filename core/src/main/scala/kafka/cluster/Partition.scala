@@ -818,10 +818,7 @@ class Partition(val topicPartition: TopicPartition,
       // AutoMQ inject start
       val closeHandle = DataPathMonitor.recordPartitionCloseStarted(topicPartition)
       try {
-        needCloseLog.get match {
-          case elasticLog: ElasticUnifiedLog => elasticLog.close()
-          case other => other.close()
-        }
+        needCloseLog.get.close()
       } finally {
         closeHandle.close()
       }

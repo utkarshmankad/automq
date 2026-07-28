@@ -157,8 +157,7 @@ public class ElasticLogSegmentManager {
         }
 
         MetaKeyValue kv = MetaKeyValue.of(MetaStream.LOG_META_KEY, ElasticLogMeta.encode(meta));
-        CompletableFuture<?> appendFuture = metaStream.append(kv);
-        return appendFuture.thenApply(nil -> {
+        return metaStream.append(kv).thenApply(nil -> {
             LOGGER.info("{} save log meta {}", logIdent, meta);
             trimStream(trimOffsets);
             return meta;

@@ -286,15 +286,7 @@ class ElasticReplicaManager(
                 // When broker is not response for the partition, we need to close the partition
                 // instead of delete the partition.
                 val start = System.currentTimeMillis()
-                try {
-                  hostedPartition.partition.close()
-                } catch {
-                  case e: Throwable =>
-                    // Keep the stopped source reachable so replaying the same metadata delta can retry close. The
-                    // MetaStream memoizes freeze and the handoff prepare attempt, so a close retry never retries prepare.
-                    allPartitions.putIfNotExists(topicPartition, hostedPartition)
-                    throw e
-                }
+                hostedPartition.partition.close()
                 info(s"partition $topicPartition is closed, cost ${System.currentTimeMillis() - start} ms")
               } else {
                 // Logs are not deleted here. They are deleted in a single batch later on.
@@ -1136,11 +1128,11 @@ class ElasticReplicaManager(
    * @return A future which completes when the partition has been deleted.
    */
   private def doPartitionDeletionAsyncLocked(stopPartition: StopPartition): CompletableFuture[Void] = {
-    doPartitionDeletionAsyncLocked(stopPartition, None, _ => {})
+    doPartitionDeletionAsyncLocked(stopPartition, _ => {})
   }
 
   private def doPartitionDeletionAsyncLocked(stopPartition: StopPartition,
-    reassignmentTarget: Option[Int], callback: TopicPartition => Unit): CompletableFuture[Void] = {
+    callback: TopicPartition => Unit): CompletableFuture[Void] = {
     val prevOp = partitionOpMap.getOrDefault(stopPartition.topicPartition, CompletableFuture.completedFuture(null))
     val opCf = new CompletableFuture[Void]()
     val tracker = partitionStatusTracker.tracker(stopPartition.topicPartition)
@@ -1149,16 +1141,7 @@ class ElasticReplicaManager(
     closingPartitions.put(stopPartition.topicPartition, opCf)
     prevOp.whenComplete((_, _) => {
       partitionCloseOpExecutor.execute(() => {
-        var closeFailure: Throwable = null
         try {
-          reassignmentTarget.foreach { targetBrokerId =>
-            getPartition(stopPartition.topicPartition) match {
-              case hostedPartition: HostedPartition.Online =>
-                hostedPartition.partition.topicId.foreach(topicId => ElasticLogManager.armSourceClose(
-                  topicId, stopPartition.topicPartition.partition(), targetBrokerId))
-              case _ =>
-            }
-          }
           tracker.closing()
           val delete = mutable.Set[StopPartition]()
           delete.add(stopPartition)
@@ -1172,40 +1155,16 @@ class ElasticReplicaManager(
             }
           }
           callback(stopPartition.topicPartition)
-        } catch {
-          case e: Throwable =>
-            closeFailure = e
-            tracker.failed()
-            opCf.completeExceptionally(e)
         } finally {
-          if (closeFailure == null) {
-            opCf.complete(null)
-          }
+          opCf.complete(null)
           partitionOpMap.remove(stopPartition.topicPartition, opCf)
           closingPartitions.remove(stopPartition.topicPartition, opCf)
           tracker.release()
-          if (closeFailure == null) {
-            tracker.closed()
-          }
+          tracker.closed()
         }
       })
     })
     opCf
-  }
-
-  /**
-   * Resolves only a healthy V6 single-replica source-to-target reassignment. Topic deletion, unavailable targets,
-   * and every legacy version retain the normal close path.
-   */
-  private def gracefulReassignmentTarget(tp: TopicPartition, delta: TopicsDelta,
-    newImage: MetadataImage): Option[Int] = {
-    OptionConverters.toScala(FastReassignmentTransition.classify(tp, delta, newImage))
-      .filter(_.sourceId() == config.nodeId)
-      .flatMap(transition => Option(newImage.cluster().broker(transition.targetId()))
-        .map(registration => transition.targetId() -> registration))
-      .filter { case (_, registration) => !registration.fenced() && !registration.inControlledShutdown() }
-      .filter { case (_, registration) => registration.node(config.interBrokerListenerName.value()).isPresent }
-      .map(_._1)
   }
 
   /**
@@ -1233,17 +1192,16 @@ class ElasticReplicaManager(
               .map(image => image.partitions().get(tp.partition()))
               .exists(partition => partition.leader == config.nodeId)
             val deleteRemoteLog = delta.topicWasDeleted(tp.topic()) && isCurrentLeader
-            (StopPartition(tp, deleteLocalLog = true, deleteRemoteLog = deleteRemoteLog),
-              gracefulReassignmentTarget(tp, delta, newImage))
+            StopPartition(tp, deleteLocalLog = true, deleteRemoteLog = deleteRemoteLog)
           }
           .toSet
 
         def doPartitionDeletion(): Unit = {
           stateChangeLogger.info(s"Deleting ${deletes.size} partition(s).")
-          deletes.foreach { case (stopPartition, reassignmentTarget) =>
-            val opCf = doPartitionDeletionAsyncLocked(stopPartition, reassignmentTarget, callback)
+          deletes.foreach(stopPartition => {
+            val opCf = doPartitionDeletionAsyncLocked(stopPartition, callback)
             opCfList.add(opCf)
-          }
+          })
         }
 
         doPartitionDeletion()

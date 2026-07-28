@@ -520,7 +520,12 @@ class ElasticLog(val metaStream: MetaStream,
                     fastClose = false
                     warn(s"${logIdent}failed to persist final metadata; closing without handoff", e)
             }
-            closeStreams(fastClose).join()
+            val closeFuture = if (snapshotRead) {
+                streamManager.close()
+            } else {
+                streamManager.close().thenCompose(_ => metaStream.close(fastClose))
+            }
+            CoreUtils.swallow(closeFuture.join(), this)
             // AutoMQ inject end
         }
         info("log closed")
@@ -530,14 +535,10 @@ class ElasticLog(val metaStream: MetaStream,
      * Directly close all streams of the log.
      */
     def closeStreams(): CompletableFuture[Void] = {
-        closeStreams(fastClose = false)
-    }
-
-    private def closeStreams(fastClose: Boolean): CompletableFuture[Void] = {
         if (snapshotRead) {
-            streamManager.close()
+            CompletableFuture.allOf(streamManager.close())
         } else {
-            streamManager.close().thenCompose(_ => metaStream.close(fastClose))
+            CompletableFuture.allOf(streamManager.close(), metaStream.close())
         }
     }
 
@@ -816,8 +817,8 @@ object ElasticLog extends Logging {
                 info(s"${logIdent}opened existing meta stream: streamId=$metaStreamId awaitCostMs=${TimeUnit.NANOSECONDS.toMillis(awaitCostMs)} ms")
                 stream
             }
-            val metaMap = if (metaNotExists) metaStream.replay().asScala
-            else metaStream.recover().asScala
+            // fetch metas(log meta, producer snapshot, partition meta, ...) from meta stream
+            val metaMap = metaStream.replay().asScala
 
             // load meta info for this partition
             val partitionMetaOpt = metaMap.get(MetaStream.PARTITION_META_KEY).map(m => m.asInstanceOf[ElasticPartitionMeta])
