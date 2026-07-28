@@ -238,66 +238,68 @@ public class MetaStream implements Stream {
      */
     public synchronized CompletableFuture<Void> close(boolean fastClose) {
         if (closeFuture == null) {
-            closeFuture = freezeAndSend(fastClose).thenCompose(sendAttempt -> {
-                CompletableFuture<Void> compaction = sendAttempt.isPresent()
-                    && sendAttempt.get().succeeded()
-                    ? CompletableFuture.completedFuture(null)
-                    : forceCompactionForFallback();
-                return compaction.thenCompose(nil -> innerStream.close()).thenRun(() -> {
-                    fenced = true;
-                    sendAttempt.ifPresent(result -> LOGGER.info(
-                        "FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result=success reason={}",
-                        result.correlation().topicId(), result.correlation().partitionId(),
-                        result.correlation().metaStreamHandoffEndOffset(), result.reason()));
-                });
-            });
+            closeFuture = fastClose ? closeWithHandoff() : closeWithoutHandoff();
         }
         return closeFuture;
     }
 
-    private CompletableFuture<Optional<HandoffSend>> freezeAndSend(boolean fastClose) {
-        if (!fastClose) {
-            return freezeMutations().handle((nil, exception) -> {
-                if (exception != null) {
-                    LOGGER.warn("{} failed to drain MetaStream mutations during close; continuing without handoff",
-                        logIdent, exception);
-                }
-                return Optional.empty();
-            });
-        }
-        return freeze().handle((handoff, exception) -> {
+    private CompletableFuture<Void> closeWithoutHandoff() {
+        return freezeMutations().handle((nil, exception) -> {
+            if (exception != null) {
+                LOGGER.warn("{} failed to drain MetaStream mutations during close; continuing without handoff",
+                    logIdent, exception);
+            }
+            return null;
+        }).thenCompose(nil -> closeAfterFallback());
+    }
+
+    private CompletableFuture<Void> closeWithHandoff() {
+        return freezeAndSend().handle((correlation, exception) -> exception == null
+            ? closeAfterHandoff(correlation)
+            : closeAfterFallback()).thenCompose(future -> future);
+    }
+
+    private CompletableFuture<Void> closeAfterHandoff(PartitionHandoff.Key correlation) {
+        return innerStream.close().thenRun(() -> {
+            fenced = true;
+            LOGGER.info(
+                "FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result=success reason=none",
+                correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset());
+        });
+    }
+
+    private CompletableFuture<Void> closeAfterFallback() {
+        return forceCompactionForFallback().thenCompose(nil -> innerStream.close()).thenRun(() -> fenced = true);
+    }
+
+    private CompletableFuture<PartitionHandoff.Key> freezeAndSend() {
+        return freeze().whenComplete((handoff, exception) -> {
             if (exception != null) {
                 LOGGER.warn("{} failed to freeze MetaStream handoff; continuing with fallback close",
                     logIdent, exception);
-                return Optional.<MetaStreamHandoff>empty();
             }
-            return Optional.of(handoff);
-        }).thenCompose(frozen -> {
-            if (frozen.isEmpty()) {
-                return CompletableFuture.completedFuture(Optional.empty());
-            }
-            MetaStreamHandoff handoff = frozen.get();
+        }).thenCompose(handoff -> {
             PartitionHandoff partitionHandoff = new PartitionHandoff(
                 topicId, partitionId, handoff);
             return fastReassignmentManager.send(partitionHandoff)
-                .handle((nil, exception) -> {
-                    Optional<HandoffSend> sendAttempt;
+                .whenComplete((nil, exception) -> {
                     if (exception == null) {
-                        sendAttempt = Optional.of(HandoffSend.succeeded(partitionHandoff.key()));
+                        LOGGER.info(
+                            "FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} "
+                                + "result=success reason=none",
+                            partitionHandoff.key().topicId(), partitionHandoff.key().partitionId(),
+                            partitionHandoff.key().metaStreamHandoffEndOffset());
                     } else {
                         PartitionHandoffSendException failure = PartitionHandoffSendException.from(exception);
-                        sendAttempt = failure.reason() == PartitionHandoffSendException.Reason.NOT_ATTEMPTED
-                            ? Optional.empty()
-                            : Optional.of(HandoffSend.failed(partitionHandoff.key(), failure.reason()));
+                        if (failure.reason() != PartitionHandoffSendException.Reason.NOT_ATTEMPTED) {
+                            LOGGER.info(
+                                "FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} "
+                                    + "result=fallback reason={}",
+                                partitionHandoff.key().topicId(), partitionHandoff.key().partitionId(),
+                                partitionHandoff.key().metaStreamHandoffEndOffset(), failure.reason().logValue());
+                        }
                     }
-                    sendAttempt.ifPresent(sourceClose -> LOGGER.info(
-                        "FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} result={} reason={}",
-                        sourceClose.correlation().topicId(), sourceClose.correlation().partitionId(),
-                        sourceClose.correlation().metaStreamHandoffEndOffset(),
-                        sourceClose.succeeded() ? "success" : "fallback",
-                        sourceClose.reason()));
-                    return sendAttempt;
-                });
+                }).thenApply(nil -> partitionHandoff.key());
         });
     }
 
@@ -610,45 +612,6 @@ public class MetaStream implements Stream {
 
         public ByteBuffer value() {
             return value.duplicate();
-        }
-    }
-
-    private static final class HandoffSend {
-        private final PartitionHandoff.Key correlation;
-        private final boolean succeeded;
-        private final String reason;
-
-        private HandoffSend(
-            PartitionHandoff.Key correlation,
-            boolean succeeded,
-            String reason
-        ) {
-            this.correlation = correlation;
-            this.succeeded = succeeded;
-            this.reason = reason;
-        }
-
-        private static HandoffSend succeeded(PartitionHandoff.Key correlation) {
-            return new HandoffSend(correlation, true, "none");
-        }
-
-        private static HandoffSend failed(
-            PartitionHandoff.Key correlation,
-            PartitionHandoffSendException.Reason reason
-        ) {
-            return new HandoffSend(correlation, false, reason.logValue());
-        }
-
-        private PartitionHandoff.Key correlation() {
-            return correlation;
-        }
-
-        private boolean succeeded() {
-            return succeeded;
-        }
-
-        private String reason() {
-            return reason;
         }
     }
 
