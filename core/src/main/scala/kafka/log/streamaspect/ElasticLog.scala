@@ -506,12 +506,12 @@ class ElasticLog(val metaStream: MetaStream,
         partitionMeta.setRecoverOffset(recoveryPoint)
 
         maybeHandleIOException(s"Error while closing $topicPartition in dir ${dir.getParent}") {
-            CoreUtils.swallow(checkIfMemoryMappedBufferClosed(), this)
             // https://github.com/AutoMQ/automq/issues/2038
             // ElasticLogMeta should be saved after all segments are closed cause of the last segment may append new time index when close.
             // AutoMQ inject start
             var fastClose = true
             try {
+                checkIfMemoryMappedBufferClosed()
                 segments.close()
                 persistLogMeta()
                 persistPartitionMeta()
@@ -801,18 +801,26 @@ object ElasticLog extends Logging {
                     segments, new LogOffsetMetadata(0), scheduler, time, topicPartition, logDirFailureChannel, 0, leaderEpoch, true)
             }
 
+            val metaStreamTopicId = topicId.getOrElse(Uuid.ZERO_UUID)
+            val metaStreamFastReassignmentManager = if (topicId.isDefined) {
+                fastReassignmentManager
+            } else {
+                FastPartitionReassignmentManager.disabled()
+            }
             metaStream = if (metaNotExists) {
                 val stream = createMetaStream(client, key, replicationFactor, leaderEpoch, streamTags,
-                    topicId.get, topicPartition.partition(), fastReassignmentManager, logIdent = logIdent)
+                    metaStreamTopicId, topicPartition.partition(), metaStreamFastReassignmentManager,
+                    logIdent = logIdent)
                 info(s"${logIdent}created a new meta stream: streamId=${stream.streamId()}")
                 stream
             } else {
                 val metaStreamId = Unpooled.wrappedBuffer(value.get()).readLong()
-                val awaitCostMs = awaitStreamReadyForOpen(openStreamChecker, topicId.get, topicPartition.partition(), metaStreamId, leaderEpoch, logIdent = logIdent)
+                val awaitCostMs = awaitStreamReadyForOpen(openStreamChecker, metaStreamTopicId,
+                    topicPartition.partition(), metaStreamId, leaderEpoch, logIdent = logIdent)
                 // open partition meta stream
                 val stream = client.streamClient().openStream(metaStreamId, OpenStreamOptions.builder().epoch(leaderEpoch).tags(streamTags).build())
-                    .thenApply(stream => new MetaStream(stream, META_SCHEDULE_EXECUTOR, logIdent, topicId.get,
-                        topicPartition.partition(), fastReassignmentManager))
+                    .thenApply(stream => new MetaStream(stream, META_SCHEDULE_EXECUTOR, logIdent, metaStreamTopicId,
+                        topicPartition.partition(), metaStreamFastReassignmentManager))
                     .get()
                 info(s"${logIdent}opened existing meta stream: streamId=$metaStreamId awaitCostMs=${TimeUnit.NANOSECONDS.toMillis(awaitCostMs)} ms")
                 stream

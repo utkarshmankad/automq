@@ -102,7 +102,7 @@ class ElasticKafkaApis(
   protected def isExtensionApi(apiKey: ApiKeys): Boolean = ApiKeys.isExtensionApi(apiKey)
 
   /** Receives one authorized handoff request through the broker-lifecycle manager. */
-  protected def receivePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Boolean =
+  protected def receivePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Unit =
     FastPartitionReassignmentManager.instance().receive(handoffs)
   @volatile private var fetchListener: FetchListener = FetchListener.NOOP
 
@@ -930,7 +930,7 @@ class ElasticKafkaApis(
 
   // AutoMQ inject start
   /**
-   * Atomically stages a whole prepare handoff request as an optional target-side performance hint.
+   * Stages a decoded prepare handoff request as optional target-side performance hints.
    */
   def handlePreparePartitionHandoffRequest(request: RequestChannel.Request): Unit = {
     val prepareRequest = request.body[AutomqPreparePartitionHandoffRequest]
@@ -938,10 +938,9 @@ class ElasticKafkaApis(
       return
     }
     val handoffs = prepareRequest.data.handoffs.asScala.map(PartitionHandoff.fromProtocol).toList.asJava
-    val admitted = receivePartitionHandoffs(handoffs)
-    val error = if (admitted) Errors.NONE else Errors.INVALID_REQUEST
+    receivePartitionHandoffs(handoffs)
     requestHelper.sendMaybeThrottle(request, new AutomqPreparePartitionHandoffResponse(
-      new AutomqPreparePartitionHandoffResponseData().setErrorCode(error.code)))
+      new AutomqPreparePartitionHandoffResponseData().setErrorCode(Errors.NONE.code)))
   }
 
   // AutoMQ inject end

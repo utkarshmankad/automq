@@ -18,6 +18,7 @@
  */
 package kafka.log.streamaspect;
 
+import com.automq.stream.utils.Systems;
 import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
@@ -25,25 +26,25 @@ import com.google.common.cache.Weigher;
 
 import java.time.Duration;
 import java.util.Collection;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 /**
  * A bounded, expiring target-side staging cache for optional partition handoff hints.
- * Batch admission and destructive lookup are serialized so callers observe all-or-nothing staging. Each broker
+ * Received hints are always inserted; weight or expiry eviction is observed later as a normal cache miss. Each broker
  * lifecycle owns one cache, and {@link #clear()} discards its process-local contents.
  */
 public final class PartitionHandoffCache {
-    public static final long DEFAULT_MAXIMUM_WEIGHT = 256L * 1024 * 1024;
+    private static final long MIB = 1L << 20;
+    private static final long HEAP_BYTES_PER_WEIGHT_STEP = 2L << 30;
+    private static final long WEIGHT_PER_HEAP_STEP = 32L << 20;
+    public static final long DEFAULT_MAXIMUM_WEIGHT = defaultMaximumWeight(Systems.HEAP_MEMORY_SIZE);
     public static final Duration DEFAULT_EXPIRY = Duration.ofSeconds(30);
 
-    private final long maximumWeight;
     private final Cache<PartitionHandoff.Key, PartitionHandoff> cache;
 
     /**
-     * Creates a cache with the 256 MiB default weight and 30-second expiry after write.
+     * Creates a cache with a heap-scaled default weight and 30-second expiry after write.
      */
     public PartitionHandoffCache() {
         this(DEFAULT_MAXIMUM_WEIGHT, DEFAULT_EXPIRY, Ticker.systemTicker());
@@ -63,7 +64,6 @@ public final class PartitionHandoffCache {
         if (expiry.isZero() || expiry.isNegative()) {
             throw new IllegalArgumentException("expiry must be positive");
         }
-        this.maximumWeight = maximumWeight;
         this.cache = CacheBuilder.newBuilder()
             .concurrencyLevel(1)
             .maximumWeight(maximumWeight)
@@ -75,31 +75,14 @@ public final class PartitionHandoffCache {
     }
 
     /**
-     * Stages the entire batch or rejects it without modifying the cache.
+     * Inserts every decoded handoff. Weight enforcement may immediately evict any entry.
      *
      * @param handoffs received handoffs
-     * @return true when every unique handoff was staged
      */
-    public synchronized boolean putAll(Collection<PartitionHandoff> handoffs) {
-        Map<PartitionHandoff.Key, PartitionHandoff> batch = new HashMap<>();
-        long batchWeight = 0;
+    public synchronized void putAll(Collection<PartitionHandoff> handoffs) {
         for (PartitionHandoff handoff : handoffs) {
-            if (batch.putIfAbsent(handoff.key(), handoff) != null) {
-                return false;
-            }
-            batchWeight += handoff.encodedSize();
-            if (batchWeight > maximumWeight) {
-                return false;
-            }
+            cache.put(handoff.key(), handoff);
         }
-        cache.putAll(batch);
-        cache.cleanUp();
-        if (!cache.asMap().keySet().containsAll(batch.keySet())) {
-            cache.invalidateAll(batch.keySet());
-            cache.cleanUp();
-            return false;
-        }
-        return true;
     }
 
     /**
@@ -110,10 +93,8 @@ public final class PartitionHandoffCache {
      */
     public synchronized Optional<PartitionHandoff> take(PartitionHandoff.Key key) {
         PartitionHandoff handoff = cache.getIfPresent(key);
-        cache.cleanUp();
         if (handoff != null) {
             cache.invalidate(key);
-            cache.cleanUp();
         }
         return Optional.ofNullable(handoff);
     }
@@ -123,6 +104,10 @@ public final class PartitionHandoffCache {
      */
     public synchronized void clear() {
         cache.invalidateAll();
-        cache.cleanUp();
+    }
+
+    static long defaultMaximumWeight(long heapMemorySize) {
+        return Math.max(192L * MIB,
+            heapMemorySize / HEAP_BYTES_PER_WEIGHT_STEP * WEIGHT_PER_HEAP_STEP);
     }
 }

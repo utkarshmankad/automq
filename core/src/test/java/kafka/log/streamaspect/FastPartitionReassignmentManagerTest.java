@@ -56,13 +56,13 @@ public class FastPartitionReassignmentManagerTest {
         PartitionHandoff first = handoff(0, 10);
         PartitionHandoff second = handoff(1, 20);
 
-        assertTrue(manager.receive(List.of(first, second)));
+        manager.receive(List.of(first, second));
         assertEquals(first, manager.take(first.key()).orElseThrow());
         assertTrue(manager.take(first.key()).isEmpty());
         assertEquals(second, manager.take(second.key()).orElseThrow());
     }
 
-    /** Given prepare transport fails exceptionally, manager resolves one stable fallback outcome. */
+    /** Given send transport fails exceptionally, manager resolves one stable fallback outcome. */
     @Test
     public void testSendFailureResolvesToFallback() {
         AtomicInteger attempts = new AtomicInteger();
@@ -72,14 +72,14 @@ public class FastPartitionReassignmentManagerTest {
         }, new PartitionHandoffCache(), null, null,
             (topicId, partitionId) -> new Node(2, "target", 9092));
 
-        PartitionHandoffPreparer.PrepareResult result = manager.send(handoff(0, 10)).join().orElseThrow();
+        PartitionHandoffSendResult result = manager.send(handoff(0, 10)).join().orElseThrow();
 
         assertEquals(1, attempts.get());
-        assertFalse(result.prepared());
-        assertEquals(PartitionHandoffPreparer.PrepareResult.Reason.PREPARE_FAILURE, result.reason());
+        assertFalse(result.succeeded());
+        assertEquals(PartitionHandoffSendResult.Reason.SEND_FAILURE, result.reason());
     }
 
-    /** Given V6 metadata has one healthy remote replica, source prepare derives that broker without caller state. */
+    /** Given V6 metadata has one healthy remote replica, source send derives that broker without caller state. */
     @Test
     public void testSendResolvesTargetFromMetadataCache() {
         Uuid topicId = Uuid.randomUuid();
@@ -100,12 +100,12 @@ public class FastPartitionReassignmentManagerTest {
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((node, handoff) -> {
             assertEquals(target, node);
             attempts.incrementAndGet();
-            return CompletableFuture.completedFuture(true);
+            return CompletableFuture.completedFuture(PartitionHandoffSendResult.success());
         }, new PartitionHandoffCache(), null, null,
             (resolvedTopicId, partitionId) -> FastPartitionReassignmentManager.resolveTarget(
                 metadataCache, listenerName, 1, resolvedTopicId, partitionId));
 
-        assertTrue(manager.send(handoff(topicId, 0, 10)).join().orElseThrow().prepared());
+        assertTrue(manager.send(handoff(topicId, 0, 10)).join().orElseThrow().succeeded());
         assertEquals(1, attempts.get());
     }
 
@@ -116,13 +116,14 @@ public class FastPartitionReassignmentManagerTest {
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
             null, new PartitionHandoffCache(), null, scheduler, null);
         PartitionHandoff handoff = handoff(0, 10);
-        assertTrue(manager.receive(List.of(handoff)));
+        manager.receive(List.of(handoff));
 
         manager.close();
 
         assertTrue(scheduler.isShutdown());
         assertTrue(manager.take(handoff.key()).isEmpty());
-        assertFalse(manager.receive(List.of(handoff)));
+        manager.receive(List.of(handoff));
+        assertTrue(manager.take(handoff.key()).isEmpty());
     }
 
     private static PartitionHandoff handoff(int partitionId, long endOffset) {

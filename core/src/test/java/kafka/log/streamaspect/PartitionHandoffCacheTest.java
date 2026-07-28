@@ -33,12 +33,20 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Verifies bounded, expiring, get-once partition handoff staging. */
 @Tag("S3Unit")
 public class PartitionHandoffCacheTest {
+    private static final long MIB = 1L << 20;
+    private static final long GIB = 1L << 30;
+
+    /** The default cache floor applies to small heaps and scales in 2-GiB steps above it. */
+    @Test
+    public void testDefaultMaximumWeightScalesWithHeap() {
+        assertEquals(192L * MIB, PartitionHandoffCache.defaultMaximumWeight(1L * GIB));
+        assertEquals(192L * MIB, PartitionHandoffCache.defaultMaximumWeight(8L * GIB));
+        assertEquals(256L * MIB, PartitionHandoffCache.defaultMaximumWeight(16L * GIB));
+    }
 
     /**
      * Given an admitted handoff, lookup consumes the exact identity once.
@@ -48,7 +56,7 @@ public class PartitionHandoffCacheTest {
         PartitionHandoffCache cache = cache(1024, Ticker.systemTicker());
         PartitionHandoff handoff = handoff(0, 10, 8);
 
-        assertTrue(cache.putAll(List.of(handoff)));
+        cache.putAll(List.of(handoff));
         assertEquals(Optional.of(handoff), cache.take(handoff.key()));
         assertEquals(Optional.empty(), cache.take(handoff.key()));
         assertEquals(Optional.empty(), cache.take(new PartitionHandoff.Key(
@@ -63,7 +71,7 @@ public class PartitionHandoffCacheTest {
         TestTicker ticker = new TestTicker();
         PartitionHandoffCache cache = cache(1024, ticker);
         PartitionHandoff handoff = handoff(0, 10, 8);
-        assertTrue(cache.putAll(List.of(handoff)));
+        cache.putAll(List.of(handoff));
 
         ticker.advance(30, TimeUnit.SECONDS);
 
@@ -79,8 +87,8 @@ public class PartitionHandoffCacheTest {
         PartitionHandoff second = handoff(1, 20, 40);
         PartitionHandoffCache cache = cache(first.encodedSize() + second.encodedSize() - 1, Ticker.systemTicker());
 
-        assertTrue(cache.putAll(List.of(first)));
-        assertTrue(cache.putAll(List.of(second)));
+        cache.putAll(List.of(first));
+        cache.putAll(List.of(second));
 
         assertEquals(Optional.empty(), cache.take(first.key()));
         assertEquals(Optional.of(second), cache.take(second.key()));
@@ -96,21 +104,17 @@ public class PartitionHandoffCacheTest {
     }
 
     /**
-     * Given a batch whose total weight cannot fit, admission rejects all entries and preserves existing state.
+     * Given two decoded handoffs have the same identity, the later hint replaces the earlier one.
      */
     @Test
-    public void testWholeBatchAdmissionRejectsWithoutPartialStaging() {
-        PartitionHandoff existing = handoff(0, 10, 8);
-        PartitionHandoff first = handoff(1, 20, 40);
-        PartitionHandoff second = handoff(2, 30, 40);
-        PartitionHandoffCache cache = cache(first.encodedSize() + second.encodedSize() - 1, Ticker.systemTicker());
-        assertTrue(cache.putAll(List.of(existing)));
+    public void testLaterDuplicateReplacesEarlierHandoff() {
+        PartitionHandoff first = handoff(0, 10, 8);
+        PartitionHandoff replacement = handoff(0, 10, 16);
+        PartitionHandoffCache cache = cache(1024, Ticker.systemTicker());
 
-        assertFalse(cache.putAll(List.of(first, second)));
+        cache.putAll(List.of(first, replacement));
 
-        assertEquals(Optional.of(existing), cache.take(existing.key()));
-        assertEquals(Optional.empty(), cache.take(first.key()));
-        assertEquals(Optional.empty(), cache.take(second.key()));
+        assertEquals(Optional.of(replacement), cache.take(first.key()));
     }
 
     private static PartitionHandoffCache cache(long maximumWeight, Ticker ticker) {

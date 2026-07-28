@@ -43,14 +43,14 @@ import java.util.stream.Collectors;
 
 /**
  * Sends optional partition handoff hints in bounded, per-target batches.
- * A failed, lost, timed-out, or oversized prepare always resolves to fallback and is never retried here.
+ * A failed, lost, timed-out, or oversized send always resolves to fallback and is never retried here.
  * After a timeout, that target remains quarantined until the outstanding transport request settles.
  *
  * <p>This class is thread-safe. It owns transient per-target queues for its lifetime and retains one empty target
  * state after that target is first used. The supplied scheduler and network sender remain caller-owned and are not
  * closed by this class; callers should discard the sender with its broker lifecycle.
  */
-public final class PartitionHandoffSender implements ObservablePartitionHandoffPreparer {
+public final class PartitionHandoffSender {
     public static final int DEFAULT_MAX_REQUEST_BODY_SIZE = 32 * 1024 * 1024;
     public static final long LINGER_MS = 1;
     public static final long DEFAULT_TIMEOUT_MS = 100;
@@ -69,7 +69,7 @@ public final class PartitionHandoffSender implements ObservablePartitionHandoffP
      * Creates a sender using the standard broker network client and ticket 09 defaults.
      *
      * @param asyncSender broker network client
-     * @param scheduler scheduler used only for linger and the independent prepare timeout
+     * @param scheduler scheduler used only for linger and the independent send timeout
      */
     public PartitionHandoffSender(AsyncSender asyncSender, ScheduledExecutorService scheduler) {
         this(adapt(asyncSender), scheduler, DEFAULT_MAX_REQUEST_BODY_SIZE, DEFAULT_TIMEOUT_MS);
@@ -81,7 +81,7 @@ public final class PartitionHandoffSender implements ObservablePartitionHandoffP
      * @param requestSender broker request boundary
      * @param scheduler scheduler used for linger and timeout
      * @param maximumRequestBodySize maximum actual encoded request-body bytes
-     * @param timeoutMs independent prepare timeout in milliseconds
+     * @param timeoutMs independent send timeout in milliseconds
      */
     public PartitionHandoffSender(
         RequestSender requestSender,
@@ -102,20 +102,19 @@ public final class PartitionHandoffSender implements ObservablePartitionHandoffP
     }
 
     /**
-     * Queues one handoff for a target and reports the stable prepare outcome. An unsuccessful result means the caller
-     * must use its normal ObjectStorage fallback.
+     * Queues one handoff for a target and reports the stable send outcome. An unsuccessful result means the caller
+     * must use normal metadata-stream recovery.
      *
      * @param target target broker
      * @param handoff frozen partition handoff
      * @return the outcome completed after the target acknowledges, rejects, or times out the whole containing batch
      */
-    @Override
-    public CompletableFuture<PartitionHandoffPreparer.PrepareResult> prepareOutcome(
+    public CompletableFuture<PartitionHandoffSendResult> send(
         Node target,
         PartitionHandoff handoff
     ) {
         if (encodedRequestBodySize(List.of(handoff)) > maximumRequestBodySize) {
-            return CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.tooLarge());
+            return CompletableFuture.completedFuture(PartitionHandoffSendResult.tooLarge());
         }
         PendingHandoff pending = new PendingHandoff(handoff);
         targets.computeIfAbsent(target, TargetQueue::new).add(pending);
@@ -161,7 +160,7 @@ public final class PartitionHandoffSender implements ObservablePartitionHandoffP
 
         private synchronized void add(PendingHandoff handoff) {
             if (timedOut != null) {
-                handoff.result.complete(PartitionHandoffPreparer.PrepareResult.timeout());
+                handoff.result.complete(PartitionHandoffSendResult.timeout());
                 return;
             }
             if (pending == null) {
@@ -206,19 +205,19 @@ public final class PartitionHandoffSender implements ObservablePartitionHandoffP
             try {
                 response = requestSender.send(target, builder);
             } catch (RuntimeException exception) {
-                complete(batch, PartitionHandoffPreparer.PrepareResult.failure());
+                complete(batch, PartitionHandoffSendResult.failure());
                 return;
             }
             if (response == null) {
-                complete(batch, PartitionHandoffPreparer.PrepareResult.failure());
+                complete(batch, PartitionHandoffSendResult.failure());
                 return;
             }
             batch.timeout = scheduler.schedule(
                 () -> timeout(batch), timeoutMs, TimeUnit.MILLISECONDS);
             response.whenComplete((value, exception) -> complete(batch,
                 exception == null && value != null && value.data().errorCode() == Errors.NONE.code()
-                    ? PartitionHandoffPreparer.PrepareResult.success()
-                    : PartitionHandoffPreparer.PrepareResult.failure()));
+                    ? PartitionHandoffSendResult.success()
+                    : PartitionHandoffSendResult.failure()));
         }
 
         private synchronized void timeout(Batch batch) {
@@ -227,19 +226,19 @@ public final class PartitionHandoffSender implements ObservablePartitionHandoffP
             }
             timedOut = batch;
             inflight = null;
-            batch.handoffs.forEach(handoff -> handoff.result.complete(PartitionHandoffPreparer.PrepareResult.timeout()));
+            batch.handoffs.forEach(handoff -> handoff.result.complete(PartitionHandoffSendResult.timeout()));
             ready.forEach(readyBatch ->
                 readyBatch.handoffs.forEach(handoff ->
-                    handoff.result.complete(PartitionHandoffPreparer.PrepareResult.timeout())));
+                    handoff.result.complete(PartitionHandoffSendResult.timeout())));
             ready.clear();
             if (pending != null) {
                 pending.handoffs.forEach(handoff ->
-                    handoff.result.complete(PartitionHandoffPreparer.PrepareResult.timeout()));
+                    handoff.result.complete(PartitionHandoffSendResult.timeout()));
                 pending = null;
             }
         }
 
-        private synchronized void complete(Batch batch, PartitionHandoffPreparer.PrepareResult result) {
+        private synchronized void complete(Batch batch, PartitionHandoffSendResult result) {
             if (inflight != batch) {
                 if (timedOut == batch) {
                     timedOut = null;
@@ -286,7 +285,7 @@ public final class PartitionHandoffSender implements ObservablePartitionHandoffP
 
     private static final class PendingHandoff {
         private final PartitionHandoff handoff;
-        private final CompletableFuture<PartitionHandoffPreparer.PrepareResult> result = new CompletableFuture<>();
+        private final CompletableFuture<PartitionHandoffSendResult> result = new CompletableFuture<>();
 
         private PendingHandoff(PartitionHandoff handoff) {
             this.handoff = handoff;
@@ -299,7 +298,7 @@ public final class PartitionHandoffSender implements ObservablePartitionHandoffP
     @FunctionalInterface
     public interface RequestSender {
         /**
-         * Sends one prepare request to a target broker.
+         * Sends one handoff request to a target broker.
          *
          * @param target target broker
          * @param builder whole-batch request

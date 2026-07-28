@@ -58,17 +58,17 @@ public class PartitionHandoffSenderTest {
         CapturingNetwork network = new CapturingNetwork();
         PartitionHandoffSender exactSender = new PartitionHandoffSender(network, scheduler, exactSize, 100);
 
-        CompletableFuture<Boolean> exact = exactSender.prepare(node(1), handoff);
+        CompletableFuture<PartitionHandoffSendResult> exact = exactSender.send(node(1), handoff);
         assertEquals(1, network.requests.size());
         network.succeed(0);
-        assertTrue(exact.join());
+        assertTrue(exact.join().succeeded());
 
         CapturingNetwork oversizedNetwork = new CapturingNetwork();
         PartitionHandoffSender oversizedSender = new PartitionHandoffSender(
             oversizedNetwork, scheduler, exactSize - 1, 100);
-        CompletableFuture<Boolean> oversized = oversizedSender.prepare(node(1), handoff);
+        CompletableFuture<PartitionHandoffSendResult> oversized = oversizedSender.send(node(1), handoff);
 
-        assertFalse(oversized.join());
+        assertFalse(oversized.join().succeeded());
         assertEquals(0, oversizedNetwork.requests.size());
     }
 
@@ -82,10 +82,10 @@ public class PartitionHandoffSenderTest {
         PartitionHandoffSender sender = new PartitionHandoffSender(
             network, new ManualScheduler(), PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)) - 1, 100);
 
-        PartitionHandoffPreparer.PrepareResult result = sender.prepareOutcome(node(1), handoff).join();
+        PartitionHandoffSendResult result = sender.send(node(1), handoff).join();
 
-        assertFalse(result.prepared());
-        assertEquals(PartitionHandoffPreparer.PrepareResult.Reason.HANDOFF_TOO_LARGE, result.reason());
+        assertFalse(result.succeeded());
+        assertEquals(PartitionHandoffSendResult.Reason.HANDOFF_TOO_LARGE, result.reason());
         assertEquals(0, network.requests.size());
     }
 
@@ -101,8 +101,8 @@ public class PartitionHandoffSenderTest {
         int maximumSize = PartitionHandoffSender.encodedRequestBodySize(List.of(first, second));
         PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, maximumSize + 1, 100);
 
-        CompletableFuture<Boolean> firstResult = sender.prepare(node(1), first);
-        CompletableFuture<Boolean> secondResult = sender.prepare(node(1), second);
+        CompletableFuture<PartitionHandoffSendResult> firstResult = sender.send(node(1), first);
+        CompletableFuture<PartitionHandoffSendResult> secondResult = sender.send(node(1), second);
         assertEquals(0, network.requests.size());
 
         scheduler.runNext(1, TimeUnit.MILLISECONDS);
@@ -110,8 +110,8 @@ public class PartitionHandoffSenderTest {
         assertEquals(1, network.requests.size());
         assertEquals(2, network.requests.get(0).data().handoffs().size());
         network.succeed(0);
-        assertTrue(firstResult.join());
-        assertTrue(secondResult.join());
+        assertTrue(firstResult.join().succeeded());
+        assertTrue(secondResult.join().succeeded());
     }
 
     /**
@@ -127,14 +127,14 @@ public class PartitionHandoffSenderTest {
         }
         int exactSize = PartitionHandoffSender.encodedRequestBodySize(handoffs);
         PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, exactSize, 100);
-        List<CompletableFuture<Boolean>> results = handoffs.stream()
-            .map(handoff -> sender.prepare(node(1), handoff))
+        List<CompletableFuture<PartitionHandoffSendResult>> results = handoffs.stream()
+            .map(handoff -> sender.send(node(1), handoff))
             .toList();
 
         assertEquals(1, network.requests.size());
         assertEquals(128, network.requests.get(0).data().handoffs().size());
         network.succeed(0);
-        assertTrue(results.stream().allMatch(CompletableFuture::join));
+        assertTrue(results.stream().allMatch(result -> result.join().succeeded()));
     }
 
     /**
@@ -149,16 +149,16 @@ public class PartitionHandoffSenderTest {
         int oneHandoffSize = PartitionHandoffSender.encodedRequestBodySize(List.of(first));
         PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, oneHandoffSize, 100);
 
-        CompletableFuture<Boolean> firstResult = sender.prepare(node(1), first);
-        CompletableFuture<Boolean> secondResult = sender.prepare(node(1), second);
+        CompletableFuture<PartitionHandoffSendResult> firstResult = sender.send(node(1), first);
+        CompletableFuture<PartitionHandoffSendResult> secondResult = sender.send(node(1), second);
         assertEquals(1, network.requests.size());
 
         network.succeed(0);
 
-        assertTrue(firstResult.join());
+        assertTrue(firstResult.join().succeeded());
         assertEquals(2, network.requests.size());
         network.succeed(1);
-        assertTrue(secondResult.join());
+        assertTrue(secondResult.join().succeeded());
     }
 
     /**
@@ -172,8 +172,8 @@ public class PartitionHandoffSenderTest {
         int exactSize = PartitionHandoffSender.encodedRequestBodySize(List.of(handoff));
         PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, exactSize, 100);
 
-        sender.prepare(node(1), handoff);
-        sender.prepare(node(2), handoff(1, 16));
+        sender.send(node(1), handoff);
+        sender.send(node(2), handoff(1, 16));
 
         assertEquals(List.of(1, 2), network.targetIds());
     }
@@ -187,13 +187,13 @@ public class PartitionHandoffSenderTest {
         CapturingNetwork network = new CapturingNetwork();
         PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, 1024, 100);
 
-        CompletableFuture<Boolean> first = sender.prepare(node(1), handoff(0, 16));
-        CompletableFuture<Boolean> second = sender.prepare(node(1), handoff(1, 16));
+        CompletableFuture<PartitionHandoffSendResult> first = sender.send(node(1), handoff(0, 16));
+        CompletableFuture<PartitionHandoffSendResult> second = sender.send(node(1), handoff(1, 16));
         scheduler.runNext(1, TimeUnit.MILLISECONDS);
         network.fail(0, Errors.BROKER_NOT_AVAILABLE);
 
-        assertFalse(first.join());
-        assertFalse(second.join());
+        assertFalse(first.join().succeeded());
+        assertFalse(second.join().succeeded());
     }
 
     /**
@@ -207,27 +207,27 @@ public class PartitionHandoffSenderTest {
         int exactSize = PartitionHandoffSender.encodedRequestBodySize(List.of(firstHandoff));
         PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, exactSize, 100);
 
-        CompletableFuture<Boolean> first = sender.prepare(node(1), firstHandoff);
-        CompletableFuture<Boolean> second = sender.prepare(node(1), handoff(1, 16));
+        CompletableFuture<PartitionHandoffSendResult> first = sender.send(node(1), firstHandoff);
+        CompletableFuture<PartitionHandoffSendResult> second = sender.send(node(1), handoff(1, 16));
         assertEquals(1, network.requests.size());
 
         scheduler.runNext(100, TimeUnit.MILLISECONDS);
 
-        assertFalse(first.join());
-        assertFalse(second.join());
+        assertFalse(first.join().succeeded());
+        assertFalse(second.join().succeeded());
         assertEquals(1, network.requests.size());
 
-        CompletableFuture<Boolean> afterTimeout = sender.prepare(node(1), handoff(2, 16));
-        assertFalse(afterTimeout.join());
+        CompletableFuture<PartitionHandoffSendResult> afterTimeout = sender.send(node(1), handoff(2, 16));
+        assertFalse(afterTimeout.join().succeeded());
         assertEquals(1, network.requests.size());
 
         network.succeed(0);
         assertEquals(1, network.requests.size());
 
-        CompletableFuture<Boolean> afterRequestSettles = sender.prepare(node(1), handoff(3, 16));
+        CompletableFuture<PartitionHandoffSendResult> afterRequestSettles = sender.send(node(1), handoff(3, 16));
         assertEquals(2, network.requests.size());
         network.succeed(1);
-        assertTrue(afterRequestSettles.join());
+        assertTrue(afterRequestSettles.join().succeeded());
     }
 
     /**
@@ -240,11 +240,11 @@ public class PartitionHandoffSenderTest {
         PartitionHandoffSender sender = new PartitionHandoffSender(
             new CapturingNetwork(), scheduler, PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)), 100);
 
-        CompletableFuture<PartitionHandoffPreparer.PrepareResult> result = sender.prepareOutcome(node(1), handoff);
+        CompletableFuture<PartitionHandoffSendResult> result = sender.send(node(1), handoff);
         scheduler.runNext(100, TimeUnit.MILLISECONDS);
 
-        assertFalse(result.join().prepared());
-        assertEquals(PartitionHandoffPreparer.PrepareResult.Reason.PREPARE_TIMEOUT, result.join().reason());
+        assertFalse(result.join().succeeded());
+        assertEquals(PartitionHandoffSendResult.Reason.SEND_TIMEOUT, result.join().reason());
     }
 
     private static Node node(int id) {

@@ -44,17 +44,17 @@ import scala.Option;
 /**
  * Owns all process-local fast partition reassignment resources for one broker lifecycle.
  *
- * <p>The manager is the only broker runtime boundary for preparing, atomically staging, and destructively consuming
- * handoff hints. It also owns the sender's network and scheduler resources and discards all ephemeral target state on
- * close. Handoffs remain optional performance hints; every unsuccessful prepare or take requires ObjectStorage
- * fallback by {@link MetaStream}.
+ * <p>The manager is the only broker runtime boundary for sending, receiving, and destructively consuming handoff
+ * hints. It also owns the sender's network and scheduler resources and discards all ephemeral target state on close.
+ * Handoffs remain optional performance hints; every unsuccessful send or take requires metadata-stream fallback by
+ * {@link MetaStream}.
  */
 public final class FastPartitionReassignmentManager implements AutoCloseable {
     private static final FastPartitionReassignmentManager DISABLED =
         new FastPartitionReassignmentManager(null, new PartitionHandoffCache(), null, null, null);
     private static volatile FastPartitionReassignmentManager instance = DISABLED;
 
-    private final PartitionHandoffPreparer preparer;
+    private final SendOperation sendOperation;
     private final PartitionHandoffCache cache;
     private final AsyncSender networkSender;
     private final ScheduledExecutorService scheduler;
@@ -62,13 +62,13 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     FastPartitionReassignmentManager(
-        PartitionHandoffPreparer preparer,
+        SendOperation sendOperation,
         PartitionHandoffCache cache,
         AsyncSender networkSender,
         ScheduledExecutorService scheduler,
         TargetResolver targetResolver
     ) {
-        this.preparer = preparer;
+        this.sendOperation = sendOperation;
         this.cache = cache;
         this.networkSender = networkSender;
         this.scheduler = scheduler;
@@ -90,8 +90,9 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
             "AUTOMQ_PARTITION_HANDOFF", new LogContext());
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(
             ThreadUtils.createThreadFactory("partition-handoff-scheduler", true));
+        PartitionHandoffSender handoffSender = new PartitionHandoffSender(networkSender, scheduler);
         instance = new FastPartitionReassignmentManager(
-            new PartitionHandoffSender(networkSender, scheduler), new PartitionHandoffCache(), networkSender, scheduler,
+            handoffSender::send, new PartitionHandoffCache(), networkSender, scheduler,
             (topicId, partitionId) -> resolveTarget(
                 metadataCache, config.interBrokerListenerName(), config.nodeId(), topicId, partitionId));
     }
@@ -113,8 +114,8 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
      *
      * @return empty for an ordinary close, otherwise the memoizable fast-close outcome
      */
-    public CompletableFuture<Optional<PartitionHandoffPreparer.PrepareResult>> send(PartitionHandoff handoff) {
-        if (closed.get() || preparer == null || targetResolver == null) {
+    public CompletableFuture<Optional<PartitionHandoffSendResult>> send(PartitionHandoff handoff) {
+        if (closed.get() || sendOperation == null || targetResolver == null) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
         Node target;
@@ -129,48 +130,38 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
         return sendToTarget(target, handoff).thenApply(Optional::of);
     }
 
-    private CompletableFuture<PartitionHandoffPreparer.PrepareResult> sendToTarget(
+    private CompletableFuture<PartitionHandoffSendResult> sendToTarget(
         Node target,
         PartitionHandoff handoff
     ) {
         try {
-            if (preparer instanceof ObservablePartitionHandoffPreparer) {
-                CompletableFuture<PartitionHandoffPreparer.PrepareResult> future =
-                    ((ObservablePartitionHandoffPreparer) preparer).prepareOutcome(target, handoff);
-                return future == null
-                    ? CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.failure())
-                    : future.handle((result, exception) -> exception == null && result != null
-                        ? result : PartitionHandoffPreparer.PrepareResult.failure());
-            }
-            CompletableFuture<Boolean> future = preparer.prepare(target, handoff);
+            CompletableFuture<PartitionHandoffSendResult> future = sendOperation.send(target, handoff);
             return future == null
-                ? CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.failure())
-                : future.handle((prepared, exception) -> exception == null && Boolean.TRUE.equals(prepared)
-                    ? PartitionHandoffPreparer.PrepareResult.success()
-                    : PartitionHandoffPreparer.PrepareResult.failure());
+                ? CompletableFuture.completedFuture(PartitionHandoffSendResult.failure())
+                : future.handle((result, exception) -> exception == null && result != null
+                    ? result : PartitionHandoffSendResult.failure());
         } catch (RuntimeException exception) {
-            return CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.failure());
+            return CompletableFuture.completedFuture(PartitionHandoffSendResult.failure());
         }
     }
 
     /**
-     * Atomically receives a whole decoded request into the lifecycle-owned cache.
+     * Receives a decoded request into the lifecycle-owned cache.
      *
      * @param handoffs complete request contents
-     * @return true only when the whole request was admitted
      */
-    public boolean receive(Collection<PartitionHandoff> handoffs) {
+    public void receive(Collection<PartitionHandoff> handoffs) {
         if (closed.get()) {
-            return false;
+            return;
         }
-        return cache.putAll(handoffs);
+        cache.putAll(handoffs);
     }
 
     /**
      * Destructively consumes the exact target handoff.
      *
      * @param key topic, partition, and Controller-authorized MetaStream end offset
-     * @return consumed handoff, or empty when ObjectStorage replay is required
+     * @return consumed handoff, or empty when metadata-stream replay is required
      */
     public Optional<PartitionHandoff> take(PartitionHandoff.Key key) {
         if (closed.get()) {
@@ -230,6 +221,11 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
     @FunctionalInterface
     interface TargetResolver {
         Node resolve(Uuid topicId, int partitionId);
+    }
+
+    @FunctionalInterface
+    interface SendOperation {
+        CompletableFuture<PartitionHandoffSendResult> send(Node target, PartitionHandoff handoff);
     }
 
 }

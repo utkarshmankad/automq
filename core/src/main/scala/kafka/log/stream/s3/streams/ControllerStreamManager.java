@@ -55,6 +55,8 @@ import org.apache.kafka.common.requests.s3.OpenStreamsRequest;
 import org.apache.kafka.common.requests.s3.TrimStreamsRequest;
 import org.apache.kafka.server.common.automq.AutoMQVersion;
 
+import com.automq.stream.api.exceptions.ErrorCode;
+import com.automq.stream.api.exceptions.StreamClientException;
 import com.automq.stream.s3.metadata.StreamMetadata;
 import com.automq.stream.s3.metadata.StreamState;
 import com.automq.stream.s3.streams.StreamCloseHook;
@@ -440,12 +442,9 @@ public class ControllerStreamManager implements StreamManager {
                     logger.error("Unexpected error while closing stream: {}, code: {}", request, Errors.forCode(resp.errorCode()));
                     throw Errors.forCode(resp.errorCode()).exception();
                 case STREAM_FENCED:
-                    if (failoverMode) {
-                        logger.info("Failover close reached terminal fenced state: {}", request);
-                        return ResponseHandleResult.withSuccess(null);
-                    }
                     logger.error("Unexpected error while closing stream: {}, code: {}", request, Errors.forCode(resp.errorCode()));
-                    throw Errors.forCode(resp.errorCode()).exception();
+                    throw new StreamClientException(ErrorCode.EXPIRED_STREAM_EPOCH,
+                        Errors.forCode(resp.errorCode()).message());
                 default:
                     logger.warn("Error while closing stream: {}, code: {}, retry later", request, Errors.forCode(resp.errorCode()));
                     return ResponseHandleResult.withRetry();

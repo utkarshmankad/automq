@@ -21,7 +21,9 @@ package com.automq.stream.s3;
 
 import com.automq.stream.Context;
 import com.automq.stream.api.LinkRecordDecoder;
+import com.automq.stream.api.exceptions.ErrorCode;
 import com.automq.stream.api.exceptions.FastReadFailFastException;
+import com.automq.stream.api.exceptions.StreamClientException;
 import com.automq.stream.s3.cache.CacheAccessType;
 import com.automq.stream.s3.cache.LogCache;
 import com.automq.stream.s3.cache.ReadDataBlock;
@@ -72,6 +74,7 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -315,9 +318,28 @@ public class S3Storage implements Storage {
         }
         CompletableFuture.allOf(
             streams.stream()
-                .map(s -> streamManager.closeStream(s.streamId(), s.epoch()))
+                .map(s -> closeRecoveredStream(streamManager, s, logger))
                 .toArray(CompletableFuture[]::new)
         ).get();
+    }
+
+    private static CompletableFuture<Void> closeRecoveredStream(
+        StreamManager streamManager,
+        StreamMetadata stream,
+        Logger logger
+    ) {
+        return streamManager.closeStream(stream.streamId(), stream.epoch()).handle((nil, exception) -> {
+            if (exception == null) {
+                return null;
+            }
+            Throwable cause = FutureUtil.cause(exception);
+            if (cause instanceof StreamClientException
+                && ((StreamClientException) cause).getCode() == ErrorCode.EXPIRED_STREAM_EPOCH) {
+                logger.info("recover close reached terminal fenced state for stream {}", stream);
+                return null;
+            }
+            throw new CompletionException(cause);
+        });
     }
 
     /**

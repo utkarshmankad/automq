@@ -20,12 +20,8 @@
 package kafka.log.stream.s3.streams;
 
 import kafka.log.stream.s3.network.ControllerRequestSender;
-import kafka.log.stream.s3.network.ControllerRequestSender.RequestTask;
-import kafka.log.stream.s3.network.ControllerRequestSender.ResponseHandleResult;
 
 import org.apache.kafka.common.message.CloseStreamsRequestData.CloseStreamRequest;
-import org.apache.kafka.common.message.CloseStreamsResponseData.CloseStreamResponse;
-import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.s3.CloseStreamsRequest;
 import org.apache.kafka.server.common.automq.AutoMQVersion;
 
@@ -33,17 +29,9 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
-import java.lang.reflect.Field;
-import java.util.concurrent.CompletionException;
-import java.util.function.Function;
-
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
@@ -72,25 +60,6 @@ public class ControllerStreamManagerTest {
         assertTrue(new ControllerStreamManager(null, null, 1, 2L,
             () -> AutoMQVersion.V6, false).isFastCloseSupported());
     }
-
-    /**
-     * Given a recovery close is fenced by a newer owner, failover treats it as terminal success
-     * while a normal manager retains the existing exceptional result.
-     */
-    @Test
-    public void testOnlyFailoverAcceptsFencedCloseAsTerminal() {
-        ControllerRequestSender failoverSender = fencedCloseSender();
-        ControllerStreamManager failoverManager = new ControllerStreamManager(
-            null, failoverSender, 1, 2L, () -> AutoMQVersion.V6, true);
-        assertDoesNotThrow(() -> failoverManager.closeStream0(3L, 4L, 1, 2L).join());
-
-        ControllerRequestSender normalSender = fencedCloseSender();
-        ControllerStreamManager normalManager = new ControllerStreamManager(
-            null, normalSender, 1, 2L, () -> AutoMQVersion.V6, false);
-        assertThrows(CompletionException.class,
-            () -> normalManager.closeStream0(3L, 4L, 1, 2L).join());
-    }
-
     private CloseStreamRequest captureCloseRequest(AutoMQVersion version, long endOffset) {
         ControllerRequestSender sender = mock(ControllerRequestSender.class);
         ControllerStreamManager manager = new ControllerStreamManager(null, sender, 1, 2L,
@@ -106,24 +75,4 @@ public class ControllerStreamManagerTest {
         return request.data().closeStreamRequests().get(0);
     }
 
-    @SuppressWarnings("unchecked")
-    private ControllerRequestSender fencedCloseSender() {
-        ControllerRequestSender sender = mock(ControllerRequestSender.class);
-        doAnswer(invocation -> {
-            RequestTask<CloseStreamResponse, Void> task = invocation.getArgument(0);
-            Field handlerField = RequestTask.class.getDeclaredField("responseHandler");
-            handlerField.setAccessible(true);
-            Function<CloseStreamResponse, ResponseHandleResult<Void>> handler =
-                (Function<CloseStreamResponse, ResponseHandleResult<Void>>) handlerField.get(task);
-            try {
-                ResponseHandleResult<Void> result = handler.apply(
-                    new CloseStreamResponse().setErrorCode(Errors.STREAM_FENCED.code()));
-                task.complete(result.getResponse());
-            } catch (Throwable exception) {
-                task.completeExceptionally(exception);
-            }
-            return null;
-        }).when(sender).send(any());
-        return sender;
-    }
 }

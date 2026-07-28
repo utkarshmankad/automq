@@ -20,12 +20,16 @@
 package com.automq.stream.s3;
 
 import com.automq.stream.api.ReadOptions;
+import com.automq.stream.api.exceptions.ErrorCode;
+import com.automq.stream.api.exceptions.StreamClientException;
 import com.automq.stream.s3.cache.CacheAccessType;
 import com.automq.stream.s3.cache.LogCache;
 import com.automq.stream.s3.cache.ReadDataBlock;
 import com.automq.stream.s3.cache.S3BlockCache;
 import com.automq.stream.s3.context.FetchContext;
 import com.automq.stream.s3.failover.StorageFailureHandler;
+import com.automq.stream.s3.metadata.StreamMetadata;
+import com.automq.stream.s3.metadata.StreamState;
 import com.automq.stream.s3.model.StreamRecordBatch;
 import com.automq.stream.s3.objects.CommitStreamSetObjectRequest;
 import com.automq.stream.s3.objects.CommitStreamSetObjectResponse;
@@ -49,6 +53,7 @@ import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -58,8 +63,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static com.automq.stream.s3.TestUtils.random;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -330,6 +337,42 @@ public class S3StorageTest {
         shutdownFuture.get(1, TimeUnit.SECONDS);
         verify(objectManager).commitStreamSetObject(any());
         verify(wal).shutdownGracefully();
+    }
+
+    /** A newer owner fencing a recovered old epoch is a terminal per-stream cleanup result. */
+    @Test
+    public void testRecoveryAcceptsFencedCloseAfterOwnershipHandoff() throws Exception {
+        WriteAheadLog recoveryWal = mock(WriteAheadLog.class);
+        StreamMetadata historical = new StreamMetadata(233L, 1L, 0L, 10L, StreamState.OPENED);
+        Mockito.when(streamManager.getOpeningStreams())
+            .thenReturn(CompletableFuture.completedFuture(List.of(historical)));
+        Mockito.when(streamManager.closeStream(233L, 1L))
+            .thenReturn(CompletableFuture.failedFuture(
+                new StreamClientException(ErrorCode.EXPIRED_STREAM_EPOCH, "new owner")));
+        Mockito.when(recoveryWal.recover()).thenReturn(Collections.emptyIterator());
+        Mockito.when(recoveryWal.reset()).thenReturn(CompletableFuture.completedFuture(null));
+
+        assertDoesNotThrow(() -> storage.recover0(recoveryWal, streamManager, objectManager, LOGGER));
+
+        verify(recoveryWal).reset();
+    }
+
+    /** Recovery must continue propagating close failures that do not prove the old epoch is terminal. */
+    @Test
+    public void testRecoveryPropagatesOtherCloseFailure() throws Exception {
+        WriteAheadLog recoveryWal = mock(WriteAheadLog.class);
+        StreamMetadata historical = new StreamMetadata(233L, 1L, 0L, 10L, StreamState.OPENED);
+        Mockito.when(streamManager.getOpeningStreams())
+            .thenReturn(CompletableFuture.completedFuture(List.of(historical)));
+        Mockito.when(streamManager.closeStream(233L, 1L))
+            .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("controller unavailable")));
+        Mockito.when(recoveryWal.recover()).thenReturn(Collections.emptyIterator());
+        Mockito.when(recoveryWal.reset()).thenReturn(CompletableFuture.completedFuture(null));
+
+        ExecutionException exception = assertThrows(ExecutionException.class,
+            () -> storage.recover0(recoveryWal, streamManager, objectManager, LOGGER));
+
+        assertInstanceOf(IllegalStateException.class, exception.getCause());
     }
 
     @Test

@@ -40,7 +40,7 @@ class ElasticKafkaApisTest extends KafkaApisTest {
   override protected val replicaManager: ElasticReplicaManager = mock(classOf[ElasticReplicaManager])
   private var extensionApiMatcherOverride: Option[ApiKeys => Boolean] = None
   private var brokerDispatcherFactoryOverride: Option[BrokerExtensionContext => BrokerExtensionHandleDispatcher] = None
-  private var partitionHandoffStagerOverride: Option[util.Collection[PartitionHandoff] => Boolean] = None
+  private var partitionHandoffStagerOverride: Option[util.Collection[PartitionHandoff] => Unit] = None
 
   @Test
   def shouldDelegateExtensionApiToBrokerDispatcher(): Unit = {
@@ -221,7 +221,7 @@ class ElasticKafkaApisTest extends KafkaApisTest {
     val request = buildRequest(new AutomqPreparePartitionHandoffRequest.Builder(
       new AutomqPreparePartitionHandoffRequestData().setHandoffs(util.List.of(first, second))).build())
     metadataCache = MetadataCache.kRaftMetadataCache(brokerId, () => KRaftVersion.KRAFT_VERSION_0)
-    partitionHandoffStagerOverride = Some(_.size() == 2)
+    partitionHandoffStagerOverride = Some(handoffs => assertEquals(2, handoffs.size()))
     kafkaApis = createKafkaApis(raftSupport = true)
 
     kafkaApis.handle(request, RequestLocal.NoCaching)
@@ -243,7 +243,6 @@ class ElasticKafkaApisTest extends KafkaApisTest {
     var stagingCalled = false
     partitionHandoffStagerOverride = Some(_ => {
       stagingCalled = true
-      true
     })
     metadataCache = MetadataCache.kRaftMetadataCache(brokerId, () => KRaftVersion.KRAFT_VERSION_0)
     kafkaApis = createKafkaApis(authorizer = Some(authorizer), raftSupport = true)
@@ -356,7 +355,7 @@ class ElasticKafkaApisTest extends KafkaApisTest {
       override protected def createBrokerExtensionHandleDispatcher(ops: BrokerExtensionContext): BrokerExtensionHandleDispatcher =
         brokerDispatcherFactoryOverride.map(_(ops)).getOrElse(super.createBrokerExtensionHandleDispatcher(ops))
 
-      override protected def receivePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Boolean =
+      override protected def receivePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Unit =
         partitionHandoffStagerOverride.map(_(handoffs)).getOrElse(super.receivePartitionHandoffs(handoffs))
     }
     kafkaApis.setFetchListener(fetchListener)

@@ -42,11 +42,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -61,17 +63,16 @@ public class MetaStreamTest {
     }
 
     /**
-     * Given a frozen MetaStream, when append, trim, or compaction is attempted, then each attempt fails visibly.
+     * Given a closed MetaStream, when append or trim is attempted, then each attempt fails visibly.
      */
     @Test
     public void testFrozenMetaStreamRejectsMutations() {
         MetaStream metaStream = ordinaryMetaStream(new MemoryClient.StreamImpl(1L));
 
-        metaStream.freeze().join();
+        metaStream.close().join();
 
         assertFrozenFailure(() -> metaStream.append(MetaKeyValue.of("key", ByteBuffer.wrap(new byte[] {1}))).join());
         assertFrozenFailure(() -> metaStream.trim(1L).join());
-        assertFrozenFailure(() -> metaStream.compact().join());
     }
 
     /**
@@ -79,7 +80,8 @@ public class MetaStreamTest {
      */
     @Test
     public void testFreezeBuildsLatestKeyValueHandoffWithOriginalRecords() {
-        MetaStream metaStream = ordinaryMetaStream(new MemoryClient.StreamImpl(1L));
+        AtomicReference<PartitionHandoff> sent = new AtomicReference<>();
+        MetaStream metaStream = fastMetaStream(new MemoryClient.StreamImpl(1L), sent, true);
         MetaKeyValue oldLog = MetaKeyValue.of(MetaStream.LOG_META_KEY, ByteBuffer.wrap(new byte[] {1}));
         MetaKeyValue unknown = MetaKeyValue.of("UNKNOWN_FUTURE_KEY", ByteBuffer.wrap(new byte[] {2, 3}));
         MetaKeyValue latestLog = MetaKeyValue.of(MetaStream.LOG_META_KEY, ByteBuffer.wrap(new byte[] {4, 5, 6}));
@@ -87,7 +89,8 @@ public class MetaStreamTest {
         metaStream.append(unknown).join();
         metaStream.append(latestLog).join();
 
-        MetaStreamHandoff handoff = metaStream.freeze().join();
+        metaStream.close(true).join();
+        MetaStreamHandoff handoff = sent.get().metaStreamHandoff();
 
         assertEquals(3L, handoff.endOffset());
         List<MetaStreamHandoffRecord> records = handoff.records();
@@ -110,10 +113,12 @@ public class MetaStreamTest {
         appendRaw(innerStream, oldA);
         appendRaw(innerStream, latestB);
         appendRaw(innerStream, latestA);
-        MetaStream metaStream = ordinaryMetaStream(innerStream);
+        AtomicReference<PartitionHandoff> sent = new AtomicReference<>();
+        MetaStream metaStream = fastMetaStream(innerStream, sent, true);
         metaStream.replay();
 
-        MetaStreamHandoff handoff = metaStream.freeze().join();
+        metaStream.close(true).join();
+        MetaStreamHandoff handoff = sent.get().metaStreamHandoff();
 
         assertEquals(3L, handoff.endOffset());
         assertEquals(2, handoff.records().size());
@@ -131,7 +136,7 @@ public class MetaStreamTest {
      */
     @Test
     public void testHandoffReplayPublishesCompleteTemporaryState() throws Exception {
-        MetaStream metaStream = ordinaryMetaStream(new MemoryClient.StreamImpl(1L));
+        Uuid topicId = Uuid.randomUuid();
         ElasticPartitionMeta partitionMeta = new ElasticPartitionMeta(11L, 12L, 13L);
         MetaKeyValue known = MetaKeyValue.of(
             MetaStream.PARTITION_META_KEY, ElasticPartitionMeta.encode(partitionMeta));
@@ -139,8 +144,15 @@ public class MetaStreamTest {
         MetaStreamHandoff handoff = new MetaStreamHandoff(9L, List.of(
             new MetaStreamHandoffRecord(4L, MetaKeyValue.encode(known)),
             new MetaStreamHandoffRecord(8L, MetaKeyValue.encode(unknown))));
+        PartitionHandoffCache cache = new PartitionHandoffCache();
+        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
+            null, cache, null, null, null);
+        manager.receive(List.of(new PartitionHandoff(topicId, 0, handoff)));
+        MemoryClient.StreamImpl innerStream = new MemoryClient.StreamImpl(1L);
+        innerStream.confirmOffset(handoff.endOffset());
+        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test", topicId, 0, manager);
 
-        Map<String, Object> replayed = metaStream.replay(handoff);
+        Map<String, Object> replayed = metaStream.replay();
 
         ElasticPartitionMeta replayedPartition = (ElasticPartitionMeta) replayed.get(MetaStream.PARTITION_META_KEY);
         assertEquals(11L, replayedPartition.getStartOffset());
@@ -156,17 +168,27 @@ public class MetaStreamTest {
      * published to the formal MetaStream state.
      */
     @Test
-    public void testFailedHandoffReplayPublishesNoPartialState() {
-        MetaStream metaStream = ordinaryMetaStream(new MemoryClient.StreamImpl(1L));
+    public void testFailedHandoffReplayPublishesNoPartialState() throws Exception {
+        Uuid topicId = Uuid.randomUuid();
         MetaKeyValue unknown = MetaKeyValue.of("UNKNOWN_FUTURE_KEY", ByteBuffer.wrap(new byte[] {7, 8}));
         MetaKeyValue invalidPartition = MetaKeyValue.of(
             MetaStream.PARTITION_META_KEY, ByteBuffer.wrap(new byte[] {1, 2, 3}));
         MetaStreamHandoff handoff = new MetaStreamHandoff(2L, List.of(
             new MetaStreamHandoffRecord(0L, MetaKeyValue.encode(unknown)),
             new MetaStreamHandoffRecord(1L, MetaKeyValue.encode(invalidPartition))));
+        PartitionHandoffCache cache = new PartitionHandoffCache();
+        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
+            null, cache, null, null, null);
+        manager.receive(List.of(new PartitionHandoff(topicId, 0, handoff)));
+        MemoryClient.StreamImpl innerStream = new MemoryClient.StreamImpl(1L);
+        appendRaw(innerStream, MetaKeyValue.of("FALLBACK_A", ByteBuffer.wrap(new byte[] {3})));
+        appendRaw(innerStream, MetaKeyValue.of("FALLBACK_B", ByteBuffer.wrap(new byte[] {4})));
+        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test", topicId, 0, manager);
 
-        assertThrows(RuntimeException.class, () -> metaStream.replay(handoff));
+        Map<String, Object> replayed = metaStream.replay();
 
+        assertArrayEquals(new byte[] {3}, bytes((ByteBuffer) replayed.get("FALLBACK_A")));
+        assertArrayEquals(new byte[] {4}, bytes((ByteBuffer) replayed.get("FALLBACK_B")));
         assertTrue(metaStream.get("UNKNOWN_FUTURE_KEY").isEmpty());
         assertTrue(metaStream.get(MetaStream.PARTITION_META_KEY).isEmpty());
     }
@@ -178,19 +200,20 @@ public class MetaStreamTest {
     @Test
     public void testFreezeDrainsAdmittedAppendAndRejectsConcurrentMutations() {
         BlockingAppendStream innerStream = new BlockingAppendStream(1L);
-        MetaStream metaStream = ordinaryMetaStream(innerStream);
+        AtomicReference<PartitionHandoff> sent = new AtomicReference<>();
+        MetaStream metaStream = fastMetaStream(innerStream, sent, true);
         MetaKeyValue admitted = MetaKeyValue.of("key", ByteBuffer.wrap(new byte[] {7}));
         metaStream.append(admitted);
 
-        CompletableFuture<MetaStreamHandoff> freezeFuture = metaStream.freeze();
+        CompletableFuture<Void> closeFuture = metaStream.close(true);
 
-        assertFalse(freezeFuture.isDone());
+        assertFalse(closeFuture.isDone());
         assertFrozenFailure(() -> metaStream.append(MetaKeyValue.of("late", ByteBuffer.wrap(new byte[] {8}))).join());
         assertFrozenFailure(() -> metaStream.trim(1L).join());
-        assertFrozenFailure(() -> metaStream.compact().join());
         innerStream.completeAppend();
 
-        MetaStreamHandoff handoff = freezeFuture.join();
+        closeFuture.join();
+        MetaStreamHandoff handoff = sent.get().metaStreamHandoff();
         assertEquals(1L, handoff.endOffset());
         assertEquals(1, handoff.records().size());
         assertEquals(0L, handoff.records().get(0).baseOffset());
@@ -199,50 +222,85 @@ public class MetaStreamTest {
     }
 
     /**
-     * Given an admitted mutation fails during freeze, when freeze is retried, then the failure stays visible and the
+     * Given an admitted mutation fails while close drains it, when close continues, then handoff is skipped and the
      * MetaStream remains terminally non-writable.
      */
     @Test
-    public void testFailedFreezeCannotReturnToWritableState() {
+    public void testFailedCloseDrainFallsBackAndRemainsNonWritable() {
         BlockingAppendStream innerStream = new BlockingAppendStream(1L);
-        MetaStream metaStream = ordinaryMetaStream(innerStream);
+        AtomicReference<PartitionHandoff> sent = new AtomicReference<>();
+        MetaStream metaStream = fastMetaStream(innerStream, sent, true);
         CompletableFuture<AppendResult> appendFuture =
             metaStream.append(MetaKeyValue.of("key", ByteBuffer.wrap(new byte[] {1})));
+        CompletableFuture<Void> closeFuture = metaStream.close(true);
 
         innerStream.failAppend();
 
         assertThrows(CompletionException.class, appendFuture::join);
-        CompletableFuture<MetaStreamHandoff> freezeFuture = metaStream.freeze();
-        assertThrows(CompletionException.class, freezeFuture::join);
-        assertThrows(CompletionException.class, () -> metaStream.freeze().join());
+        closeFuture.join();
+        assertTrue(sent.get() == null);
         assertFrozenFailure(() -> metaStream.append(MetaKeyValue.of("late", ByteBuffer.wrap(new byte[] {2}))).join());
         assertFrozenFailure(() -> metaStream.trim(1L).join());
-        assertFrozenFailure(() -> metaStream.compact().join());
     }
 
-    /** A failed inner close remains retryable without repeating the frozen handoff prepare attempt. */
+    /** Repeated close calls share one lifecycle attempt and one result. */
     @Test
-    public void testReassignmentCloseRetryReusesPreparedHandoff() {
-        FailCloseOnceStream innerStream = new FailCloseOnceStream(1L);
-        AtomicInteger prepareAttempts = new AtomicInteger();
+    public void testReassignmentCloseIsMemoizedAtPublicBoundary() {
+        CountingCloseStream innerStream = new CountingCloseStream(1L);
+        AtomicInteger sendAttempts = new AtomicInteger();
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
-            prepareAttempts.incrementAndGet();
-            return CompletableFuture.completedFuture(true);
+            sendAttempts.incrementAndGet();
+            return CompletableFuture.completedFuture(PartitionHandoffSendResult.success());
         }, new PartitionHandoffCache(), null, null, (topicId, partitionId) -> new Node(2, "target", 9092));
         MetaStream metaStream = new MetaStream(
             innerStream, scheduler, "test", Uuid.ZERO_UUID, 0, manager);
 
-        assertThrows(CompletionException.class, () -> metaStream.close(true).join());
+        CompletableFuture<Void> first = metaStream.close(true);
+        CompletableFuture<Void> second = metaStream.close(true);
+
+        assertSame(first, second);
+        first.join();
+        assertEquals(1, sendAttempts.get());
+        assertEquals(1, innerStream.closeAttempts.get());
+        assertTrue(metaStream.isFenced());
+    }
+
+    /** Prepare fallback force-compacts metadata history before closing the inner stream. */
+    @Test
+    public void testPrepareFallbackForceCompactsBeforeClose() throws Exception {
+        MemoryClient.StreamImpl innerStream = new MemoryClient.StreamImpl(1L);
+        MetaKeyValue oldA = MetaKeyValue.of("A", ByteBuffer.wrap(new byte[] {1}));
+        MetaKeyValue latestB = MetaKeyValue.of("B", ByteBuffer.wrap(new byte[] {2}));
+        MetaKeyValue latestA = MetaKeyValue.of("A", ByteBuffer.wrap(new byte[] {3}));
+        appendRaw(innerStream, oldA);
+        appendRaw(innerStream, latestB);
+        appendRaw(innerStream, latestA);
+        MetaStream metaStream = fastMetaStream(innerStream, new AtomicReference<>(), false);
+        metaStream.replay();
+
         metaStream.close(true).join();
 
-        assertEquals(1, prepareAttempts.get());
-        assertEquals(2, innerStream.closeAttempts.get());
-        assertTrue(metaStream.isFenced());
+        assertEquals(4L, innerStream.nextOffset());
+        assertEquals(2, innerStream.fetch(null, 2L, 4L, 1024).join().recordBatchList().size());
     }
 
     private MetaStream ordinaryMetaStream(Stream innerStream) {
         return new MetaStream(innerStream, scheduler, "test", Uuid.ZERO_UUID, -1,
             FastPartitionReassignmentManager.disabled());
+    }
+
+    private MetaStream fastMetaStream(
+        Stream innerStream,
+        AtomicReference<PartitionHandoff> sent,
+        boolean sendSucceeds
+    ) {
+        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
+            sent.set(handoff);
+            return CompletableFuture.completedFuture(sendSucceeds
+                ? PartitionHandoffSendResult.success()
+                : PartitionHandoffSendResult.failure());
+        }, new PartitionHandoffCache(), null, null, (topicId, partitionId) -> new Node(2, "target", 9092));
+        return new MetaStream(innerStream, scheduler, "test", Uuid.randomUuid(), 0, manager);
     }
 
     private static void assertFrozenFailure(Runnable operation) {
@@ -289,18 +347,16 @@ public class MetaStreamTest {
         }
     }
 
-    private static final class FailCloseOnceStream extends MemoryClient.StreamImpl {
+    private static final class CountingCloseStream extends MemoryClient.StreamImpl {
         private final AtomicInteger closeAttempts = new AtomicInteger();
 
-        private FailCloseOnceStream(long streamId) {
+        private CountingCloseStream(long streamId) {
             super(streamId);
         }
 
         @Override
         public CompletableFuture<Void> close() {
-            if (closeAttempts.incrementAndGet() == 1) {
-                return CompletableFuture.failedFuture(new IllegalStateException("close failed"));
-            }
+            closeAttempts.incrementAndGet();
             return CompletableFuture.completedFuture(null);
         }
     }
