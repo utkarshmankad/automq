@@ -22,7 +22,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 
 /** Emits the stable operator-facing markers for fast reassignment lifecycle transitions. */
 public final class FastReassignmentObservability {
@@ -33,62 +32,26 @@ public final class FastReassignmentObservability {
 
     static void logPrepare(
         PartitionHandoff.Key correlation,
-        PartitionHandoffPreparer.PrepareResult result,
-        long freezeNanos,
-        long prepareNanos
+        PartitionHandoffPreparer.PrepareResult result
     ) {
-        LOGGER.info("FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
-                + "freezeMs={} lingerPrepareMs={}",
+        LOGGER.info("FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} result={} reason={}",
             correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset(),
             result.prepared() ? "success" : "fallback",
-            result.fallbackReason().logValue(), millis(freezeNanos), millis(prepareNanos));
+            result.fallbackReason().logValue());
     }
 
     static void logClose(
         PartitionHandoff.Key correlation,
-        PartitionHandoffPreparer.PrepareResult prepareResult,
-        long inflightDrainNanos,
-        long dataStreamCloseNanos,
-        long freezeNanos,
-        long prepareNanos,
-        long metaStreamCloseNanos
+        PartitionHandoffPreparer.PrepareResult prepareResult
     ) {
-        LOGGER.info("FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
-                + "inflightDrainMs={} dataStreamCloseMs={} freezeMs={} lingerPrepareMs={} metaStreamCloseMs={}",
+        LOGGER.info("FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result={} reason={}",
             correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset(), "success",
-            prepareResult.fallbackReason().logValue(),
-            millis(inflightDrainNanos), millis(dataStreamCloseNanos), millis(freezeNanos), millis(prepareNanos),
-            millis(metaStreamCloseNanos));
+            prepareResult.fallbackReason().logValue());
     }
 
-    static void logOpen(
-        PartitionHandoff.Key correlation,
-        OpenResult result,
-        FallbackReason reason,
-        long metaStreamOpenNanos,
-        long replayNanos
-    ) {
-        LOGGER.info("FAST_REASSIGNMENT_OPEN topicId={} partitionId={} handoffEndOffset={} result={} reason={} "
-                + "metaStreamOpenMs={} replayMs={}",
-            correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset(),
-            result.logValue(), reason.logValue(), millis(metaStreamOpenNanos),
-            millis(replayNanos));
-    }
-
-    private static long millis(long durationNanos) {
-        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(durationNanos));
-    }
-
-    /** Finite result values in the stable target-open marker contract. */
-    public enum OpenResult {
-        HANDOFF,
-        FALLBACK,
-        FAILURE;
-
-        /** Returns the lower-case log value. */
-        public String logValue() {
-            return name().toLowerCase(Locale.ROOT);
-        }
+    static void logOpen(PartitionHandoff.Key correlation) {
+        LOGGER.info("FAST_REASSIGNMENT_OPEN topicId={} partitionId={} handoffEndOffset={} result=handoff",
+            correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset());
     }
 
     /** Finite reason values in the stable lifecycle marker contract. */
@@ -99,9 +62,7 @@ public final class FastReassignmentObservability {
         HANDOFF_TOO_LARGE,
         CACHE_MISS,
         CACHE_EXPIRED,
-        CACHE_SIZE_EVICTED,
-        REPLAY_FAILURE,
-        OBJECT_STORAGE_REPLAY_FAILURE;
+        CACHE_SIZE_EVICTED;
 
         /** Returns the lower-snake-case log value. */
         public String logValue() {

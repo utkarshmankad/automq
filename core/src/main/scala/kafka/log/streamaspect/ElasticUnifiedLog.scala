@@ -39,7 +39,6 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.file.Path
 import java.util
-import java.util.Optional
 import java.util.concurrent.atomic.LongAdder
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CopyOnWriteArrayList, Executors}
 import scala.jdk.CollectionConverters.CollectionHasAsScala
@@ -200,22 +199,10 @@ class ElasticUnifiedLog(_logStartOffset: Long,
     }
 
     override def close(): Unit = {
-        close(Optional.empty())
-    }
-
-    /**
-     * Closes a graceful reassignment source, waiting for the optional handoff attempt before stream close.
-     */
-    def close(reassignmentContext: Optional[GracefulReassignmentCloseContext]): Unit = {
         ElasticUnifiedLog.Logs.remove(elasticLog.topicPartition, this)
-        // AutoMQ inject start
-        elasticLog.metaStream.beginClose()
-        // AutoMQ inject end
         // Avoid holding the UnifiedLog lock while the append callback drains. Final producer/log/partition metadata
         // must be captured only after every admitted append has completed.
-        val inflightDrainStartNanos = System.nanoTime()
         elasticLog.lastAppendAckFuture.get()
-        val inflightDrainNanos = System.nanoTime() - inflightDrainStartNanos
         lock synchronized {
             maybeFlushMetadataFile()
             elasticLog.checkIfMemoryMappedBufferClosed()
@@ -230,7 +217,7 @@ class ElasticUnifiedLog(_logStartOffset: Long,
             flush(true)
         }
         lock synchronized {
-            elasticLog.close(reassignmentContext, inflightDrainNanos)
+            elasticLog.close()
         }
         elasticLog.isMemoryMappedBufferClosed = true
         // Since https://github.com/AutoMQ/automq/pull/2837 , AutoMQ won't create the partition directory when the partition opens

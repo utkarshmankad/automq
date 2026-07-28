@@ -222,12 +222,10 @@ class ElasticLogTest {
     }
 
     /**
-     * Given close has begun, when the log closes, then final log and cleaned-shutdown partition metadata are frozen.
+     * Given a log closes, final log and cleaned-shutdown partition metadata are frozen by MetaStream close.
      */
     @Test
-    def testLogCloseAfterBeginClosePersistsCleanedShutdownMetadata(): Unit = {
-        log.metaStream.beginClose()
-
+    def testLogClosePersistsCleanedShutdownMetadata(): Unit = {
         log.close()
 
         val handoff = log.metaStream.freeze().join()
@@ -259,15 +257,15 @@ class ElasticLogTest {
                 prepareResult
             }
         }
+        val manager = fastReassignmentManager(preparer)
         val source = createElasticLogWithActiveSegment(
             dir = TestUtils.randomPartitionLogDir(tmpDir),
             config = LogTestUtils.createLogConfig(),
             client = client,
-            fastReassignmentManager = fastReassignmentManager(preparer))
+            fastReassignmentManager = manager)
+        armSourceClose(source, manager)
 
-        val closeFuture = CompletableFuture.runAsync(() => source.close(Optional.of(
-            new GracefulReassignmentCloseContext(new Node(2, "target", 9092), Uuid.ZERO_UUID,
-                source.topicPartition.partition()))))
+        val closeFuture = CompletableFuture.runAsync(() => source.close())
 
         assertTrue(prepared.await(10, TimeUnit.SECONDS))
         assertFalse(closeFuture.isDone)
@@ -297,17 +295,17 @@ class ElasticLogTest {
                 prepareResult
             }
         }
+        val manager = fastReassignmentManager(preparer)
         val source = createElasticLogWithActiveSegment(
             dir = TestUtils.randomPartitionLogDir(tmpDir),
             config = LogTestUtils.createLogConfig(),
             client = client,
-            fastReassignmentManager = fastReassignmentManager(preparer))
-        val context = Optional.of(new GracefulReassignmentCloseContext(
-            new Node(2, "target", 9092), Uuid.ZERO_UUID, source.topicPartition.partition()))
+            fastReassignmentManager = manager)
+        armSourceClose(source, manager)
 
         val closeFuture = CompletableFuture.runAsync(() => {
             closeThread.set(Thread.currentThread())
-            source.close(context)
+            source.close()
             interruptRestored.set(Thread.interrupted())
         })
         assertTrue(prepared.await(10, TimeUnit.SECONDS))
@@ -324,11 +322,10 @@ class ElasticLogTest {
     }
 
     /**
-     * Given the final metadata append fails, fast close never prepares or closes MetaStream. A retry may close data
-     * streams, but the failed terminal MetaStream mutation still prevents ownership release.
+     * Given final metadata persistence fails, the source closes normally without preparing a handoff.
      */
     @Test
-    def testV6SourceFinalMetadataFailurePreventsFastClose(): Unit = {
+    def testV6SourceFinalMetadataFailureDisablesHandoff(): Unit = {
         val failAppendOnce = new AtomicBoolean()
         val client = new CloseTrackingClient(failAppendOnce = failAppendOnce)
         val attempts = new AtomicInteger()
@@ -338,22 +335,18 @@ class ElasticLogTest {
                 CompletableFuture.completedFuture(true)
             }
         }
+        val manager = fastReassignmentManager(preparer)
         val source = createElasticLogWithActiveSegment(
             dir = TestUtils.randomPartitionLogDir(tmpDir),
             config = LogTestUtils.createLogConfig(),
             client = client,
-            fastReassignmentManager = fastReassignmentManager(preparer))
-        val context = Optional.of(new GracefulReassignmentCloseContext(
-            new Node(2, "target", 9092), Uuid.ZERO_UUID, source.topicPartition.partition()))
+            fastReassignmentManager = manager)
+        armSourceClose(source, manager)
 
         failAppendOnce.set(true)
-        assertThrows(classOf[Throwable], () => source.close(context))
+        source.close()
         assertEquals(0, attempts.get())
-        assertTrue(client.createdStreams.asScala.exists(_.closeCount.get() == 0))
-
-        assertThrows(classOf[Throwable], () => source.close(context))
-        assertEquals(0, attempts.get())
-        assertTrue(client.createdStreams.asScala.exists(_.closeCount.get() == 0))
+        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
     }
 
     /**
@@ -370,15 +363,15 @@ class ElasticLogTest {
                 CompletableFuture.failedFuture(new IOException("prepare failed"))
             }
         }
+        val manager = fastReassignmentManager(preparer)
         val source = createElasticLogWithActiveSegment(
             dir = TestUtils.randomPartitionLogDir(tmpDir),
             config = LogTestUtils.createLogConfig(),
             client = client,
-            fastReassignmentManager = fastReassignmentManager(preparer))
+            fastReassignmentManager = manager)
+        armSourceClose(source, manager)
 
-        source.close(Optional.of(
-            new GracefulReassignmentCloseContext(new Node(2, "target", 9092), Uuid.ZERO_UUID,
-                source.topicPartition.partition())))
+        source.close()
 
         assertEquals(1, attempts.get())
         assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
@@ -399,17 +392,17 @@ class ElasticLogTest {
                 CompletableFuture.completedFuture(true)
             }
         }
+        val manager = fastReassignmentManager(preparer)
         val source = createElasticLogWithActiveSegment(
             dir = TestUtils.randomPartitionLogDir(tmpDir),
             config = LogTestUtils.createLogConfig(),
             client = client,
-            fastReassignmentManager = fastReassignmentManager(preparer))
-        val context = Optional.of(new GracefulReassignmentCloseContext(
-            new Node(2, "target", 9092), Uuid.ZERO_UUID, source.topicPartition.partition()))
+            fastReassignmentManager = manager)
+        armSourceClose(source, manager)
 
         assertThrows(classOf[Throwable], () =>
-            source.close(context))
-        source.close(context)
+            source.close())
+        source.close()
 
         assertEquals(1, attempts.get())
         assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() >= 1))
@@ -426,7 +419,7 @@ class ElasticLogTest {
             dir = TestUtils.randomPartitionLogDir(tmpDir),
             config = LogTestUtils.createLogConfig(),
             client = client)
-        source.close(Optional.empty())
+        source.close()
 
         assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
     }
@@ -450,17 +443,19 @@ class ElasticLogTest {
                 CompletableFuture.completedFuture(cache.putAll(List(handoff).asJava))
             }
         }
+        val manager = fastReassignmentManager(preparer)
         val source = createElasticLogWithActiveSegment(
             dir = sourceDir,
             config = LogTestUtils.createLogConfig(),
             topicPartition = partition,
+            topicId = topicId,
             client = sourceClient,
-            fastReassignmentManager = fastReassignmentManager(preparer))
+            fastReassignmentManager = manager)
         appendRecords(List(new SimpleRecord("source-0".getBytes), new SimpleRecord("source-1".getBytes)), source)
         val sourceTail = source.logEndOffset
 
-        source.close(Optional.of(new GracefulReassignmentCloseContext(
-            new Node(2, "target", 9092), topicId, partition.partition())))
+        armSourceClose(source, manager, topicId)
+        source.close()
 
         val handoff = prepared.get()
         assertNotNull(handoff)
@@ -487,7 +482,7 @@ class ElasticLogTest {
 
     /**
      * Given a successful source-to-target handoff, stable prepare, close, and open markers expose correlation,
-     * outcomes, and phase durations without asserting a latency threshold.
+     * outcomes without coupling the marker contract to internal phase timings.
      */
     @Test
     def testFastReassignmentMarkersExposeStableExternalFields(): Unit = {
@@ -504,16 +499,18 @@ class ElasticLogTest {
                 CompletableFuture.completedFuture(cache.putAll(List(handoff).asJava))
             }
         }
+        val manager = fastReassignmentManager(preparer)
         val source = createElasticLogWithActiveSegment(
             dir = sourceDir,
             config = LogTestUtils.createLogConfig(),
             topicPartition = partition,
+            topicId = topicId,
             client = sourceClient,
-            fastReassignmentManager = fastReassignmentManager(preparer))
+            fastReassignmentManager = manager)
 
         try {
-            source.close(Optional.of(new GracefulReassignmentCloseContext(
-                new Node(2, "target", 9092), topicId, partition.partition())))
+            armSourceClose(source, manager, topicId)
+            source.close()
             val handoff = prepared.get()
             val targetParent = Files.createTempDirectory(tmpDir.toPath, "marker-target").toFile
             val targetDir = new File(targetParent, sourceDir.getName)
@@ -529,21 +526,19 @@ class ElasticLogTest {
             val messages = appender.getMessages.asScala
             assertTrue(messages.exists(message => message.contains("FAST_REASSIGNMENT_PREPARE") &&
                 message.contains(correlation) && message.contains("result=success") && message.contains("reason=none") &&
-                message.contains("freezeMs=") && message.contains("lingerPrepareMs=")))
+                !message.contains("Ms=")))
             assertTrue(messages.exists(message => message.contains("FAST_REASSIGNMENT_CLOSE") &&
-                message.contains(correlation) && message.contains("inflightDrainMs=") &&
-                message.contains("dataStreamCloseMs=") && message.contains("freezeMs=") &&
-                message.contains("lingerPrepareMs=") && message.contains("metaStreamCloseMs=")))
+                message.contains(correlation) && message.contains("result=success") && message.contains("reason=none") &&
+                !message.contains("Ms=")))
             assertTrue(messages.exists(message => message.contains("FAST_REASSIGNMENT_OPEN") &&
-                message.contains(correlation) && message.contains("result=handoff") && message.contains("reason=none") &&
-                message.contains("metaStreamOpenMs=") && message.contains("replayMs=") &&
-                !message.contains("remainingStreamOpenMs=") && !message.contains("totalReadinessMs=")))
+                message.contains(correlation) && message.contains("result=handoff") &&
+                !message.contains("Ms=")))
         } finally {
             appender.close()
         }
     }
 
-    /** A normal broker reopen must not be reported as a fast reassignment target cache miss. */
+    /** A normal broker reopen with no matching handoff retains ObjectStorage replay without a fast marker. */
     @Test
     def testOrdinaryExistingLogReopenDoesNotEmitFastReassignmentOpen(): Unit = {
         val appender = LogCaptureAppender.createAndRegister()
@@ -553,16 +548,11 @@ class ElasticLogTest {
         val metaStream = targetMetaStreamWithObjectStorageMetadata(47L, startOffset = 19L)
         val client = new TargetClient(metaStream)
         registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
-        val cache = new PartitionHandoffCache()
-        val staged = partitionHandoff(topicId, targetPartition.partition(), metaStream.nextOffset(), startOffset = 99L)
-        assertTrue(cache.putAll(List(staged).asJava))
-
         val reopened = openExistingLogWithoutReassignment(client, targetDir, targetPartition, topicId,
-            cache)
+            new PartitionHandoffCache())
         try {
             assertEquals(19L, reopened.partitionMeta.getStartOffset)
             assertTrue(metaStream.fetchCount.get() > 0)
-            assertTrue(cache.take(staged.key()).isPresent)
             assertFalse(appender.getMessages.asScala.exists(_.contains("FAST_REASSIGNMENT_OPEN")))
         } finally {
             reopened.close()
@@ -570,9 +560,9 @@ class ElasticLogTest {
         }
     }
 
-    /** A target OPEN marker is emitted after MetaStream recovery, before partition write readiness. */
+    /** A cache miss retains ObjectStorage recovery without emitting a fast OPEN marker. */
     @Test
-    def testFastReassignmentOpenMarkerIsEmittedAfterMetaStreamRecovery(): Unit = {
+    def testCacheMissDoesNotEmitFastReassignmentOpen(): Unit = {
         val appender = LogCaptureAppender.createAndRegister()
         val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
         val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
@@ -584,38 +574,7 @@ class ElasticLogTest {
         val reopened = openExistingLog(client, targetDir, targetPartition, topicId,
             new PartitionHandoffCache())
         try {
-            assertTrue(appender.getMessages.asScala.exists(message =>
-                message.contains("FAST_REASSIGNMENT_OPEN") && message.contains(s"topicId=$topicId") &&
-                    message.contains("result=fallback") && message.contains("reason=cache_miss")))
-        } finally {
-            reopened.close()
-            appender.close()
-        }
-    }
-
-    /** Durable Controller stream ownership preserves target-restart fallback classification without an old delta. */
-    @Test
-    def testControllerStreamOwnershipClassifiesRestartedTargetOpen(): Unit = {
-        val appender = LogCaptureAppender.createAndRegister()
-        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
-        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
-        val topicId = Uuid.randomUuid()
-        val metaStream = targetMetaStreamWithObjectStorageMetadata(49L, startOffset = 21L)
-        val client = new TargetClient(metaStream)
-        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
-        val checker = new OpenStreamChecker {
-            override def check(topicId: Uuid, partition: Int, streamId: Long, epoch: Long): Boolean = true
-
-            override def isFastReassignmentTarget(
-                topicId: Uuid, partition: Int, streamId: Long, epoch: Long): Boolean = true
-        }
-
-        val reopened = openExistingLogWithoutReassignment(client, targetDir, targetPartition, topicId,
-            new PartitionHandoffCache(), checker)
-        try {
-            assertTrue(appender.getMessages.asScala.exists(message =>
-                message.contains("FAST_REASSIGNMENT_OPEN") && message.contains(s"topicId=$topicId") &&
-                    message.contains("result=fallback") && message.contains("reason=cache_miss")))
+            assertFalse(appender.getMessages.asScala.exists(_.contains("FAST_REASSIGNMENT_OPEN")))
         } finally {
             reopened.close()
             appender.close()
@@ -639,18 +598,20 @@ class ElasticLogTest {
                 handoff: PartitionHandoff): CompletableFuture[PartitionHandoffPreparer.PrepareResult] =
                 CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.timeout())
         }
+        val failedManager = fastReassignmentManager(failedPreparer)
+        val timedOutManager = fastReassignmentManager(timedOutPreparer)
         val failedSource = createElasticLogWithActiveSegment(
             dir = TestUtils.randomPartitionLogDir(tmpDir), config = LogTestUtils.createLogConfig(),
-            fastReassignmentManager = fastReassignmentManager(failedPreparer))
+            topicId = topicId, fastReassignmentManager = failedManager)
         val timedOutSource = createElasticLogWithActiveSegment(
             dir = TestUtils.randomPartitionLogDir(tmpDir), config = LogTestUtils.createLogConfig(),
-            fastReassignmentManager = fastReassignmentManager(timedOutPreparer))
+            topicId = topicId, fastReassignmentManager = timedOutManager)
 
         try {
-            failedSource.close(Optional.of(new GracefulReassignmentCloseContext(
-                new Node(2, "target", 9092), topicId, failedSource.topicPartition.partition())))
-            timedOutSource.close(Optional.of(new GracefulReassignmentCloseContext(
-                new Node(2, "target", 9092), topicId, timedOutSource.topicPartition.partition())))
+            armSourceClose(failedSource, failedManager, topicId)
+            armSourceClose(timedOutSource, timedOutManager, topicId)
+            failedSource.close()
+            timedOutSource.close()
 
             val prepareMarkers = appender.getMessages.asScala.filter(_.contains("FAST_REASSIGNMENT_PREPARE"))
             assertTrue(prepareMarkers.exists(message =>
@@ -767,9 +728,7 @@ class ElasticLogTest {
             assertTrue(metaStream.fetchCount.get() > 0)
             assertEquals(metaStream.seededMetadataAppendCount.get(), metaStream.appendCountAtFirstFetch.get())
             assertTrue(cache.take(invalidHandoff.key()).isEmpty)
-            assertTrue(appender.getMessages.asScala.exists(message =>
-                message.contains("FAST_REASSIGNMENT_OPEN") && message.contains(s"topicId=$topicId") &&
-                    message.contains("result=fallback") && message.contains("reason=replay_failure")))
+            assertFalse(appender.getMessages.asScala.exists(_.contains("FAST_REASSIGNMENT_OPEN")))
         } finally {
             recovered.close()
             appender.close()
@@ -777,11 +736,10 @@ class ElasticLogTest {
     }
 
     /**
-     * Given both a cache miss and authoritative ObjectStorage replay failure, the failed open marker distinguishes the
-     * ObjectStorage reason and retains the complete correlation identity.
+     * Given a cache miss and authoritative ObjectStorage replay failure, no fast OPEN marker is emitted.
      */
     @Test
-    def testObjectStorageReplayFailureEmitsStableOpenReason(): Unit = {
+    def testObjectStorageReplayFailureDoesNotEmitFastOpen(): Unit = {
         val appender = LogCaptureAppender.createAndRegister()
         val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
         val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
@@ -795,12 +753,7 @@ class ElasticLogTest {
         try {
             assertThrows(classOf[Throwable], () =>
                 openExistingLog(client, targetDir, targetPartition, topicId, new PartitionHandoffCache()))
-            assertTrue(appender.getMessages.asScala.exists(message =>
-                message.contains("FAST_REASSIGNMENT_OPEN") && message.contains(s"topicId=$topicId") &&
-                    message.contains(s"partitionId=${targetPartition.partition()}") &&
-                    message.contains(s"handoffEndOffset=${metaStream.nextOffset()}") &&
-                    message.contains("result=failure") &&
-                    message.contains("reason=object_storage_replay_failure")))
+            assertFalse(appender.getMessages.asScala.exists(_.contains("FAST_REASSIGNMENT_OPEN")))
         } finally {
             appender.close()
         }
@@ -876,41 +829,31 @@ class ElasticLogTest {
      */
     @Test
     def testUnavailableHandoffStatesFallBackToObjectStorageReplay(): Unit = {
-        val appender = LogCaptureAppender.createAndRegister()
-        try {
-            assertUnavailableHandoffFallsBack(_ => new PartitionHandoffCache())
-            assertUnavailableHandoffFallsBack(handoff => {
-                val ticker = new TestTicker()
-                val cache = new PartitionHandoffCache(1024 * 1024, Duration.ofSeconds(30), ticker)
-                assertTrue(cache.putAll(List(handoff).asJava))
-                ticker.advance(30, TimeUnit.SECONDS)
-                cache
-            })
-            assertUnavailableHandoffFallsBack(handoff => {
-                val replacement = partitionHandoff(
-                    Uuid.randomUuid(), handoff.partitionId() + 1, handoff.endOffset(), startOffset = 88L)
-                val cache = new PartitionHandoffCache(
-                    handoff.encodedSize().toLong + replacement.encodedSize() - 1,
-                    Duration.ofSeconds(30), Ticker.systemTicker())
-                assertTrue(cache.putAll(List(handoff).asJava))
-                assertTrue(cache.putAll(List(replacement).asJava))
-                cache
-            })
-            assertUnavailableHandoffFallsBack(handoff => {
-                val cache = new PartitionHandoffCache()
-                assertTrue(cache.putAll(List(handoff).asJava))
-                new ElasticLogManager(new MemoryClient(), OpenStreamChecker.NOOP,
-                    fastReassignmentManager(cache = cache)).shutdownNow()
-                cache
-            })
-
-            val messages = appender.getMessages.asScala.filter(_.contains("FAST_REASSIGNMENT_OPEN"))
-            assertTrue(messages.exists(_.contains("reason=cache_miss")))
-            assertTrue(messages.exists(_.contains("reason=cache_expired")))
-            assertTrue(messages.exists(_.contains("reason=cache_size_evicted")))
-        } finally {
-            appender.close()
-        }
+        assertUnavailableHandoffFallsBack(_ => new PartitionHandoffCache())
+        assertUnavailableHandoffFallsBack(handoff => {
+            val ticker = new TestTicker()
+            val cache = new PartitionHandoffCache(1024 * 1024, Duration.ofSeconds(30), ticker)
+            assertTrue(cache.putAll(List(handoff).asJava))
+            ticker.advance(30, TimeUnit.SECONDS)
+            cache
+        })
+        assertUnavailableHandoffFallsBack(handoff => {
+            val replacement = partitionHandoff(
+                Uuid.randomUuid(), handoff.partitionId() + 1, handoff.endOffset(), startOffset = 88L)
+            val cache = new PartitionHandoffCache(
+                handoff.encodedSize().toLong + replacement.encodedSize() - 1,
+                Duration.ofSeconds(30), Ticker.systemTicker())
+            assertTrue(cache.putAll(List(handoff).asJava))
+            assertTrue(cache.putAll(List(replacement).asJava))
+            cache
+        })
+        assertUnavailableHandoffFallsBack(handoff => {
+            val cache = new PartitionHandoffCache()
+            assertTrue(cache.putAll(List(handoff).asJava))
+            new ElasticLogManager(new MemoryClient(), OpenStreamChecker.NOOP,
+                fastReassignmentManager(cache = cache)).shutdownNow()
+            cache
+        })
     }
 
     @Test
@@ -1326,6 +1269,7 @@ class ElasticLogTest {
         logDirFailureChannel: LogDirFailureChannel = logDirFailureChannel,
         clusterId: String = "test_cluster",
         client: MemoryClient = new MemoryClient(),
+        topicId: Uuid = Uuid.ZERO_UUID,
         fastReassignmentManager: FastPartitionReassignmentManager =
             FastPartitionReassignmentManager.disabled()): ElasticLog = {
         //        Context.enableTestMode()
@@ -1340,7 +1284,7 @@ class ElasticLogTest {
             logDirFailureChannel = logDirFailureChannel,
             maxTransactionTimeoutMs = 5 * 60 * 1000,
             producerStateManagerConfig = producerStateManagerConfig,
-            topicId = Some(Uuid.ZERO_UUID),
+            topicId = Some(topicId),
             leaderEpoch = 0,
             openStreamChecker = OpenStreamChecker.NOOP,
             fastReassignmentManager = fastReassignmentManager,
@@ -1353,12 +1297,7 @@ class ElasticLogTest {
         topicId: Uuid,
         cache: PartitionHandoffCache,
         checker: OpenStreamChecker = OpenStreamChecker.NOOP): ElasticLog = {
-        OpenHint.markFastReassignmentTarget()
-        try {
-            openExistingLogWithoutReassignment(client, dir, partition, topicId, cache, checker)
-        } finally {
-            OpenHint.clearFastReassignmentTarget()
-        }
+        openExistingLogWithoutReassignment(client, dir, partition, topicId, cache, checker)
     }
 
     private def openExistingLogWithoutReassignment(client: MemoryClient,
@@ -1388,7 +1327,13 @@ class ElasticLogTest {
         preparer: PartitionHandoffPreparer = null,
         cache: PartitionHandoffCache = new PartitionHandoffCache()
     ): FastPartitionReassignmentManager =
-        new FastPartitionReassignmentManager(preparer, cache, null, null)
+        new FastPartitionReassignmentManager(preparer, cache, null, null,
+            _ => new Node(2, "target", 9092))
+
+    private def armSourceClose(source: ElasticLog,
+        manager: FastPartitionReassignmentManager,
+        topicId: Uuid = Uuid.ZERO_UUID): Unit =
+        manager.armSourceClose(topicId, source.topicPartition.partition(), 2)
 
     private def registerMetaStream(client: MemoryClient,
         partition: TopicPartition,

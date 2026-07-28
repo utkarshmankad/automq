@@ -31,7 +31,7 @@ import kafka.log.streamaspect.client.{ClientFactoryProxy, Context}
 import kafka.server.{BrokerServer, BrokerTopicStats, KafkaConfig}
 import kafka.utils.Logging
 import org.apache.kafka.common.utils.{LogContext, ThreadUtils, Time}
-import org.apache.kafka.common.{TopicPartition, Uuid}
+import org.apache.kafka.common.{Node, TopicPartition, Uuid}
 import org.apache.kafka.server.util.Scheduler
 import org.apache.kafka.storage.internals.log.{LogConfig, LogDirFailureChannel, LogOffsetsListener, ProducerStateManagerConfig}
 import org.slf4j.LoggerFactory
@@ -136,6 +136,9 @@ class ElasticLogManager(val client: Client,
   private[streamaspect] def stagePartitionHandoffs(handoffs: java.util.Collection[PartitionHandoff]): Boolean =
     fastReassignmentManager.stage(handoffs)
 
+  private[streamaspect] def armSourceClose(topicId: Uuid, partitionId: Int, targetBrokerId: Int): Unit =
+    fastReassignmentManager.armSourceClose(topicId, partitionId, targetBrokerId)
+
 }
 
 object ElasticLogManager {
@@ -168,7 +171,11 @@ object ElasticLogManager {
       val executor = Executors.newSingleThreadScheduledExecutor(
         ThreadUtils.createThreadFactory("partition-handoff-scheduler", true))
       new FastPartitionReassignmentManager(new PartitionHandoffSender(networkSender, executor),
-        new PartitionHandoffCache(), networkSender, executor)
+        new PartitionHandoffCache(), networkSender, executor,
+        new java.util.function.IntFunction[Node] {
+          override def apply(targetBrokerId: Int): Node =
+            broker.metadataCache.getAliveBrokerNode(targetBrokerId, config.interBrokerListenerName).orNull
+        })
     } else {
       FastPartitionReassignmentManager.disabled()
     }
@@ -193,6 +200,9 @@ object ElasticLogManager {
 
   def stagePartitionHandoffs(handoffs: java.util.Collection[PartitionHandoff]): Boolean =
     INSTANCE.exists(_.stagePartitionHandoffs(handoffs))
+
+  def armSourceClose(topicId: Uuid, partitionId: Int, targetBrokerId: Int): Unit =
+    INSTANCE.foreach(_.armSourceClose(topicId, partitionId, targetBrokerId))
 
   def removeLog(topicPartition: TopicPartition, log: ElasticUnifiedLog): Unit = {
     instance().get.removeLog(topicPartition, log)

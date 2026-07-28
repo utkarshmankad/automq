@@ -47,9 +47,9 @@ public class FastPartitionReassignmentManagerTest {
         PartitionHandoff second = handoff(1, 20);
 
         assertTrue(manager.stage(List.of(first, second)));
-        assertEquals(first, manager.take(first.key()).handoff().orElseThrow());
-        assertTrue(manager.take(first.key()).handoff().isEmpty());
-        assertEquals(second, manager.take(second.key()).handoff().orElseThrow());
+        assertEquals(first, manager.take(first.key()).orElseThrow());
+        assertTrue(manager.take(first.key()).isEmpty());
+        assertEquals(second, manager.take(second.key()).orElseThrow());
     }
 
     /** Given prepare transport fails exceptionally, manager resolves one stable fallback outcome. */
@@ -74,14 +74,14 @@ public class FastPartitionReassignmentManagerTest {
     public void testCloseDiscardsCacheAndSchedulerResources() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
-            null, new PartitionHandoffCache(), null, scheduler);
+            null, new PartitionHandoffCache(), null, scheduler, null);
         PartitionHandoff handoff = handoff(0, 10);
         assertTrue(manager.stage(List.of(handoff)));
 
         manager.close();
 
         assertTrue(scheduler.isShutdown());
-        assertTrue(manager.take(handoff.key()).handoff().isEmpty());
+        assertTrue(manager.take(handoff.key()).isEmpty());
         assertFalse(manager.stage(List.of(handoff)));
     }
 

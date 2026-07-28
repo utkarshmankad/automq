@@ -227,17 +227,16 @@ public class MetaStreamTest {
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
             prepareAttempts.incrementAndGet();
             return CompletableFuture.completedFuture(true);
-        });
-        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test", manager);
-        GracefulReassignmentCloseContext context = new GracefulReassignmentCloseContext(
-            new Node(2, "target", 9092), Uuid.ZERO_UUID, 0);
+        }, ignored -> new Node(2, "target", 9092));
+        manager.armSourceClose(Uuid.ZERO_UUID, 0, 2);
+        MetaStream metaStream = new MetaStream(
+            innerStream, scheduler, "test", Uuid.ZERO_UUID, 0, manager);
 
-        assertThrows(CompletionException.class, () -> metaStream.closeForReassignment(context).join());
-        MetaStream.CloseResult result = metaStream.closeForReassignment(context).join();
+        assertThrows(CompletionException.class, () -> metaStream.close(true).join());
+        metaStream.close(true).join();
 
         assertEquals(1, prepareAttempts.get());
         assertEquals(2, innerStream.closeAttempts.get());
-        assertEquals(0L, result.handoffEndOffset());
         assertTrue(metaStream.isFenced());
     }
 

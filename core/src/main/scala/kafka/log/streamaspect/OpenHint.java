@@ -30,34 +30,12 @@ public class OpenHint {
         }
     };
 
-    private static final FastThreadLocal<Boolean> FAST_REASSIGNMENT_TARGET = new FastThreadLocal<>() {
-        @Override
-        protected Boolean initialValue() {
-            return false;
-        }
-    };
-
     public static void markSnapshotRead() {
         SNAPSHOT_READ.set(true);
     }
 
     public static boolean isSnapshotRead() {
         return SNAPSHOT_READ.get();
-    }
-
-    /** Marks opens on the current thread as part of a fast reassignment target transition. */
-    public static void markFastReassignmentTarget() {
-        FAST_REASSIGNMENT_TARGET.set(true);
-    }
-
-    /** Returns whether the current broker lifecycle stack is opening a fast reassignment target. */
-    public static boolean isFastReassignmentTarget() {
-        return FAST_REASSIGNMENT_TARGET.get();
-    }
-
-    /** Clears the current thread's target hint; callers must invoke this in a finally block after marking. */
-    public static void clearFastReassignmentTarget() {
-        FAST_REASSIGNMENT_TARGET.remove();
     }
 
     public static void clear() {
