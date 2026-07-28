@@ -536,9 +536,9 @@ class ElasticLog(val metaStream: MetaStream,
      */
     def closeStreams(): CompletableFuture[Void] = {
         if (snapshotRead) {
-            CompletableFuture.allOf(streamManager.close())
+            streamManager.close()
         } else {
-            CompletableFuture.allOf(streamManager.close(), metaStream.close())
+            streamManager.close().thenCompose(_ => metaStream.close(false))
         }
     }
 

@@ -106,6 +106,8 @@ public class MetaStream implements Stream {
      * @param innerStream underlying stream
      * @param scheduler MetaStream compaction scheduler
      * @param logIdent log correlation prefix
+     * @param topicId topic identity used to correlate a handoff
+     * @param partitionId partition identity used to correlate a handoff
      * @param fastReassignmentManager lifecycle-owned handoff manager
      */
     public MetaStream(

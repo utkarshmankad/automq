@@ -80,7 +80,14 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
         return DISABLED;
     }
 
-    /** Initializes the production singleton and all broker-lifecycle handoff resources. */
+    /**
+     * Initializes the production singleton and all broker-lifecycle handoff resources.
+     *
+     * @param config broker configuration used for networking and target resolution
+     * @param metrics broker metrics registry used by the network sender
+     * @param metadataCache current cluster metadata used to resolve the target broker
+     * @throws IllegalStateException if the singleton is already initialized
+     */
     public static synchronized void initialize(KafkaConfig config, Metrics metrics, MetadataCache metadataCache) {
         if (instance != DISABLED) {
             throw new IllegalStateException("FastPartitionReassignmentManager is already initialized");
@@ -112,6 +119,7 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
     /**
      * Derives the current healthy reassignment target and sends one immutable handoff.
      *
+     * @param handoff frozen MetaStream state to send when an eligible target exists
      * @return empty for an ordinary close, otherwise the memoizable fast-close outcome
      */
     public CompletableFuture<Optional<PartitionHandoffSendResult>> send(PartitionHandoff handoff) {

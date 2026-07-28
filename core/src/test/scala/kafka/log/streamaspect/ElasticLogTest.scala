@@ -44,7 +44,7 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.time.Duration
 import java.util.{Collections, Optional}
-import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CompletableFuture, CompletionException, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import java.util.regex.Pattern
 import scala.jdk.CollectionConverters._
@@ -395,6 +395,28 @@ class ElasticLogTest {
 
         assertEquals(1, attempts.get())
         assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() >= 1))
+    }
+
+    /**
+     * Given direct data-stream close fails, MetaStream remains open so a later close can retry safely.
+     */
+    @Test
+    def testDirectCloseStreamsFailureLeavesMetaStreamOpen(): Unit = {
+        val failCloseOnce = new AtomicBoolean(true)
+        val client = new CloseTrackingClient(failCloseOnce)
+        val source = createElasticLogWithActiveSegment(
+            dir = TestUtils.randomPartitionLogDir(tmpDir),
+            config = LogTestUtils.createLogConfig(),
+            client = client)
+        val innerMetaStream = client.createdStreams.asScala
+            .find(_.streamId() == source.metaStream.streamId())
+            .get
+
+        assertThrows(classOf[CompletionException], () => source.closeStreams().join())
+        assertEquals(0, innerMetaStream.closeCount.get())
+
+        source.closeStreams().join()
+        assertEquals(1, innerMetaStream.closeCount.get())
     }
 
     /**

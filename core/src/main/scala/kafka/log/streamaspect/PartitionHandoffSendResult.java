@@ -23,19 +23,17 @@ import java.util.Locale;
 /** Stable result of sending one optional partition handoff to its target broker. */
 public final class PartitionHandoffSendResult {
     private static final PartitionHandoffSendResult SUCCESS =
-        new PartitionHandoffSendResult(true, Reason.NONE);
+        new PartitionHandoffSendResult(Reason.NONE);
     private static final PartitionHandoffSendResult FAILURE =
-        new PartitionHandoffSendResult(false, Reason.SEND_FAILURE);
+        new PartitionHandoffSendResult(Reason.SEND_FAILURE);
     private static final PartitionHandoffSendResult TIMEOUT =
-        new PartitionHandoffSendResult(false, Reason.SEND_TIMEOUT);
+        new PartitionHandoffSendResult(Reason.SEND_TIMEOUT);
     private static final PartitionHandoffSendResult TOO_LARGE =
-        new PartitionHandoffSendResult(false, Reason.HANDOFF_TOO_LARGE);
+        new PartitionHandoffSendResult(Reason.HANDOFF_TOO_LARGE);
 
-    private final boolean succeeded;
     private final Reason reason;
 
-    private PartitionHandoffSendResult(boolean succeeded, Reason reason) {
-        this.succeeded = succeeded;
+    private PartitionHandoffSendResult(Reason reason) {
         this.reason = reason;
     }
 
@@ -61,7 +59,7 @@ public final class PartitionHandoffSendResult {
 
     /** Returns true only when the target acknowledged staging. */
     public boolean succeeded() {
-        return succeeded;
+        return reason == Reason.NONE;
     }
 
     /** Returns the stable fallback reason, or {@code NONE} on success. */
