@@ -145,8 +145,7 @@ public class MetaStreamTest {
             new MetaStreamHandoffRecord(4L, MetaKeyValue.encode(known)),
             new MetaStreamHandoffRecord(8L, MetaKeyValue.encode(unknown))));
         PartitionHandoffCache cache = new PartitionHandoffCache();
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
-            null, cache, null, null, null);
+        FastPartitionReassignmentManager manager = manager(cache);
         manager.receive(List.of(new PartitionHandoff(topicId, 0, handoff)));
         MemoryClient.StreamImpl innerStream = new MemoryClient.StreamImpl(1L);
         innerStream.confirmOffset(handoff.endOffset());
@@ -177,8 +176,7 @@ public class MetaStreamTest {
             new MetaStreamHandoffRecord(0L, MetaKeyValue.encode(unknown)),
             new MetaStreamHandoffRecord(1L, MetaKeyValue.encode(invalidPartition))));
         PartitionHandoffCache cache = new PartitionHandoffCache();
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
-            null, cache, null, null, null);
+        FastPartitionReassignmentManager manager = manager(cache);
         manager.receive(List.of(new PartitionHandoff(topicId, 0, handoff)));
         MemoryClient.StreamImpl innerStream = new MemoryClient.StreamImpl(1L);
         appendRaw(innerStream, MetaKeyValue.of("FALLBACK_A", ByteBuffer.wrap(new byte[] {3})));
@@ -248,10 +246,10 @@ public class MetaStreamTest {
     public void testReassignmentCloseIsMemoizedAtPublicBoundary() {
         CountingCloseStream innerStream = new CountingCloseStream(1L);
         AtomicInteger sendAttempts = new AtomicInteger();
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
+        FastPartitionReassignmentManager manager = FastPartitionReassignmentManager.create((target, handoff) -> {
             sendAttempts.incrementAndGet();
-            return CompletableFuture.completedFuture(PartitionHandoffSendResult.success());
-        }, new PartitionHandoffCache(), null, null, (topicId, partitionId) -> new Node(2, "target", 9092));
+            return CompletableFuture.completedFuture(null);
+        }, new PartitionHandoffCache(), (topicId, partitionId) -> new Node(2, "target", 9092), () -> { });
         MetaStream metaStream = new MetaStream(
             innerStream, scheduler, "test", Uuid.ZERO_UUID, 0, manager);
 
@@ -294,13 +292,20 @@ public class MetaStreamTest {
         AtomicReference<PartitionHandoff> sent,
         boolean sendSucceeds
     ) {
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
+        FastPartitionReassignmentManager manager = FastPartitionReassignmentManager.create((target, handoff) -> {
             sent.set(handoff);
-            return CompletableFuture.completedFuture(sendSucceeds
-                ? PartitionHandoffSendResult.success()
-                : PartitionHandoffSendResult.failure());
-        }, new PartitionHandoffCache(), null, null, (topicId, partitionId) -> new Node(2, "target", 9092));
+            return sendSucceeds
+                ? CompletableFuture.completedFuture(null)
+                : CompletableFuture.failedFuture(new PartitionHandoffSendException(
+                    PartitionHandoffSendException.Reason.SEND_FAILURE));
+        }, new PartitionHandoffCache(), (topicId, partitionId) -> new Node(2, "target", 9092), () -> { });
         return new MetaStream(innerStream, scheduler, "test", Uuid.randomUuid(), 0, manager);
+    }
+
+    private FastPartitionReassignmentManager manager(PartitionHandoffCache cache) {
+        return FastPartitionReassignmentManager.create(
+            (target, handoff) -> CompletableFuture.completedFuture(null), cache,
+            (topicId, partitionId) -> null, () -> { });
     }
 
     private static void assertFrozenFailure(Runnable operation) {

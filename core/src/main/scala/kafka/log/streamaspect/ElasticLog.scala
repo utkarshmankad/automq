@@ -763,7 +763,7 @@ object ElasticLog extends Logging {
         topicId: Option[Uuid],
         leaderEpoch: Long,
         openStreamChecker: OpenStreamChecker,
-        fastReassignmentManager: FastPartitionReassignmentManager = FastPartitionReassignmentManager.disabled(),
+        fastReassignmentManager: FastPartitionReassignmentManager = FastPartitionReassignmentManager.instance(),
         snapshotRead: Boolean = false,
         forceCleanShutdownRecovery: Boolean = false
     ): ElasticLog = {

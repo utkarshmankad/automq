@@ -335,7 +335,6 @@ object ElasticUnifiedLog extends Logging {
         client: Client,
         namespace: String,
         openStreamChecker: OpenStreamChecker,
-        fastReassignmentManager: FastPartitionReassignmentManager = FastPartitionReassignmentManager.disabled(),
         snapshotRead: Boolean = false
     ): ElasticUnifiedLog = {
         val topicPartition = UnifiedLog.parseTopicPartitionName(dir)
@@ -349,9 +348,8 @@ object ElasticUnifiedLog extends Logging {
             val localLog = ElasticFailureHandlers.openWithRetry(topicPartition, forceCleanShutdownRecovery =>
                     ElasticLog(client, namespace, dir, config, scheduler, time, topicPartition,
                         partitionLogDirFailureChannel, new ConcurrentHashMap[String, Int](), maxTransactionTimeoutMs,
-                        producerStateManagerConfig, topicId, leaderEpoch, openStreamChecker, fastReassignmentManager,
-                        snapshotRead,
-                        forceCleanShutdownRecovery),
+                        producerStateManagerConfig, topicId, leaderEpoch, openStreamChecker, snapshotRead = snapshotRead,
+                        forceCleanShutdownRecovery = forceCleanShutdownRecovery),
                 openFailureContext
             )
             val leaderEpochFileCache = ElasticUnifiedLog.maybeCreateLeaderEpochCache(topicPartition, config.recordVersion, new ElasticLeaderEpochCheckpoint(localLog.leaderEpochCheckpointMeta, localLog.saveLeaderEpochCheckpoint), scheduler)

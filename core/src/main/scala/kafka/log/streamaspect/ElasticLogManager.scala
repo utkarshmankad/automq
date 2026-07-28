@@ -85,7 +85,6 @@ class ElasticLogManager(val client: Client,
       client,
       NAMESPACE,
       openStreamChecker,
-      FastPartitionReassignmentManager.instance(),
       OpenHint.isSnapshotRead
     )
     if (!snapshotRead) {

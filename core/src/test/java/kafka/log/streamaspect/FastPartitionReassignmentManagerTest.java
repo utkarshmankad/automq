@@ -34,12 +34,14 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -51,8 +53,7 @@ public class FastPartitionReassignmentManagerTest {
     /** Given a whole batch is staged, destructive take returns each exact entry only once. */
     @Test
     public void testReceiveAndDestructiveTakeThroughManagerBoundary() {
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
-            null, new PartitionHandoffCache(), null, null, null);
+        FastPartitionReassignmentManager manager = manager(new PartitionHandoffCache());
         PartitionHandoff first = handoff(0, 10);
         PartitionHandoff second = handoff(1, 20);
 
@@ -66,17 +67,29 @@ public class FastPartitionReassignmentManagerTest {
     @Test
     public void testSendFailureResolvesToFallback() {
         AtomicInteger attempts = new AtomicInteger();
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
+        FastPartitionReassignmentManager manager = FastPartitionReassignmentManager.create((target, handoff) -> {
             attempts.incrementAndGet();
             return CompletableFuture.failedFuture(new IllegalStateException("unavailable"));
-        }, new PartitionHandoffCache(), null, null,
-            (topicId, partitionId) -> new Node(2, "target", 9092));
+        }, new PartitionHandoffCache(), (topicId, partitionId) -> new Node(2, "target", 9092), () -> { });
 
-        PartitionHandoffSendResult result = manager.send(handoff(0, 10)).join().orElseThrow();
+        CompletionException exception = assertThrows(CompletionException.class,
+            () -> manager.send(handoff(0, 10)).join());
+        PartitionHandoffSendException failure = assertInstanceOf(
+            PartitionHandoffSendException.class, exception.getCause());
 
         assertEquals(1, attempts.get());
-        assertFalse(result.succeeded());
-        assertEquals(PartitionHandoffSendResult.Reason.SEND_FAILURE, result.reason());
+        assertEquals(PartitionHandoffSendException.Reason.SEND_FAILURE, failure.reason());
+    }
+
+    /** Given fast reassignment is disabled, send fails with the silent not-attempted reason. */
+    @Test
+    public void testDisabledSendIsNotAttempted() {
+        CompletionException exception = assertThrows(CompletionException.class,
+            () -> FastPartitionReassignmentManager.disabled().send(handoff(0, 10)).join());
+        PartitionHandoffSendException failure = assertInstanceOf(
+            PartitionHandoffSendException.class, exception.getCause());
+
+        assertEquals(PartitionHandoffSendException.Reason.NOT_ATTEMPTED, failure.reason());
     }
 
     /** Given V6 metadata has one healthy remote replica, source send derives that broker without caller state. */
@@ -97,15 +110,15 @@ public class FastPartitionReassignmentManagerTest {
             .build());
         when(metadataCache.getAliveBrokerNode(2, listenerName)).thenReturn(scala.Option.apply(target));
         AtomicInteger attempts = new AtomicInteger();
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((node, handoff) -> {
+        FastPartitionReassignmentManager manager = FastPartitionReassignmentManager.create((node, handoff) -> {
             assertEquals(target, node);
             attempts.incrementAndGet();
-            return CompletableFuture.completedFuture(PartitionHandoffSendResult.success());
-        }, new PartitionHandoffCache(), null, null,
+            return CompletableFuture.completedFuture(null);
+        }, new PartitionHandoffCache(),
             (resolvedTopicId, partitionId) -> FastPartitionReassignmentManager.resolveTarget(
-                metadataCache, listenerName, 1, resolvedTopicId, partitionId));
+                metadataCache, listenerName, 1, resolvedTopicId, partitionId), () -> { });
 
-        assertTrue(manager.send(handoff(topicId, 0, 10)).join().orElseThrow().succeeded());
+        manager.send(handoff(topicId, 0, 10)).join();
         assertEquals(1, attempts.get());
     }
 
@@ -113,8 +126,9 @@ public class FastPartitionReassignmentManagerTest {
     @Test
     public void testCloseDiscardsCacheAndSchedulerResources() {
         ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
-            null, new PartitionHandoffCache(), null, scheduler, null);
+        FastPartitionReassignmentManager manager = FastPartitionReassignmentManager.create(
+            (target, value) -> CompletableFuture.completedFuture(null), new PartitionHandoffCache(),
+            (topicId, partitionId) -> null, scheduler::shutdownNow);
         PartitionHandoff handoff = handoff(0, 10);
         manager.receive(List.of(handoff));
 
@@ -128,6 +142,12 @@ public class FastPartitionReassignmentManagerTest {
 
     private static PartitionHandoff handoff(int partitionId, long endOffset) {
         return handoff(Uuid.ZERO_UUID, partitionId, endOffset);
+    }
+
+    private static FastPartitionReassignmentManager manager(PartitionHandoffCache cache) {
+        return FastPartitionReassignmentManager.create(
+            (target, handoff) -> CompletableFuture.completedFuture(null), cache,
+            (topicId, partitionId) -> null, () -> { });
     }
 
     private static PartitionHandoff handoff(Uuid topicId, int partitionId, long endOffset) {

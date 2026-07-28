@@ -107,14 +107,15 @@ public final class PartitionHandoffSender {
      *
      * @param target target broker
      * @param handoff frozen partition handoff
-     * @return the outcome completed after the target acknowledges, rejects, or times out the whole containing batch
+     * @return a future that completes after the target acknowledges the whole containing batch, or completes
+     *         exceptionally when the request is rejected, times out, or cannot be sent
      */
-    public CompletableFuture<PartitionHandoffSendResult> send(
+    public CompletableFuture<Void> send(
         Node target,
         PartitionHandoff handoff
     ) {
         if (encodedRequestBodySize(List.of(handoff)) > maximumRequestBodySize) {
-            return CompletableFuture.completedFuture(PartitionHandoffSendResult.tooLarge());
+            return failed(PartitionHandoffSendException.Reason.HANDOFF_TOO_LARGE);
         }
         PendingHandoff pending = new PendingHandoff(handoff);
         targets.computeIfAbsent(target, TargetQueue::new).add(pending);
@@ -141,7 +142,7 @@ public final class PartitionHandoffSender {
     private static RequestSender adapt(AsyncSender asyncSender) {
         return (target, builder) -> asyncSender.sendRequest(target, builder).thenApply(response -> {
             if (!response.hasResponse()) {
-                return null;
+                throw new PartitionHandoffSendException(PartitionHandoffSendException.Reason.SEND_FAILURE);
             }
             return (AutomqPreparePartitionHandoffResponse) response.responseBody();
         });
@@ -160,7 +161,8 @@ public final class PartitionHandoffSender {
 
         private synchronized void add(PendingHandoff handoff) {
             if (timedOut != null) {
-                handoff.result.complete(PartitionHandoffSendResult.timeout());
+                handoff.result.completeExceptionally(
+                    new PartitionHandoffSendException(PartitionHandoffSendException.Reason.SEND_TIMEOUT));
                 return;
             }
             if (pending == null) {
@@ -205,19 +207,20 @@ public final class PartitionHandoffSender {
             try {
                 response = requestSender.send(target, builder);
             } catch (RuntimeException exception) {
-                complete(batch, PartitionHandoffSendResult.failure());
-                return;
-            }
-            if (response == null) {
-                complete(batch, PartitionHandoffSendResult.failure());
+                complete(batch, new PartitionHandoffSendException(
+                    PartitionHandoffSendException.Reason.SEND_FAILURE, exception));
                 return;
             }
             batch.timeout = scheduler.schedule(
                 () -> timeout(batch), timeoutMs, TimeUnit.MILLISECONDS);
-            response.whenComplete((value, exception) -> complete(batch,
-                exception == null && value != null && value.data().errorCode() == Errors.NONE.code()
-                    ? PartitionHandoffSendResult.success()
-                    : PartitionHandoffSendResult.failure()));
+            response.whenComplete((value, exception) -> {
+                if (exception != null || value.data().errorCode() != Errors.NONE.code()) {
+                    complete(batch, new PartitionHandoffSendException(
+                        PartitionHandoffSendException.Reason.SEND_FAILURE, exception));
+                } else {
+                    complete(batch, null);
+                }
+            });
         }
 
         private synchronized void timeout(Batch batch) {
@@ -226,19 +229,21 @@ public final class PartitionHandoffSender {
             }
             timedOut = batch;
             inflight = null;
-            batch.handoffs.forEach(handoff -> handoff.result.complete(PartitionHandoffSendResult.timeout()));
+            PartitionHandoffSendException exception = new PartitionHandoffSendException(
+                PartitionHandoffSendException.Reason.SEND_TIMEOUT);
+            batch.handoffs.forEach(handoff -> handoff.result.completeExceptionally(exception));
             ready.forEach(readyBatch ->
                 readyBatch.handoffs.forEach(handoff ->
-                    handoff.result.complete(PartitionHandoffSendResult.timeout())));
+                    handoff.result.completeExceptionally(exception)));
             ready.clear();
             if (pending != null) {
                 pending.handoffs.forEach(handoff ->
-                    handoff.result.complete(PartitionHandoffSendResult.timeout()));
+                    handoff.result.completeExceptionally(exception));
                 pending = null;
             }
         }
 
-        private synchronized void complete(Batch batch, PartitionHandoffSendResult result) {
+        private synchronized void complete(Batch batch, PartitionHandoffSendException exception) {
             if (inflight != batch) {
                 if (timedOut == batch) {
                     timedOut = null;
@@ -249,7 +254,13 @@ public final class PartitionHandoffSender {
             if (batch.timeout != null) {
                 batch.timeout.cancel(false);
             }
-            batch.handoffs.forEach(handoff -> handoff.result.complete(result));
+            batch.handoffs.forEach(handoff -> {
+                if (exception == null) {
+                    handoff.result.complete(null);
+                } else {
+                    handoff.result.completeExceptionally(exception);
+                }
+            });
             sendNext();
         }
     }
@@ -285,7 +296,7 @@ public final class PartitionHandoffSender {
 
     private static final class PendingHandoff {
         private final PartitionHandoff handoff;
-        private final CompletableFuture<PartitionHandoffSendResult> result = new CompletableFuture<>();
+        private final CompletableFuture<Void> result = new CompletableFuture<>();
 
         private PendingHandoff(PartitionHandoff handoff) {
             this.handoff = handoff;
@@ -302,11 +313,15 @@ public final class PartitionHandoffSender {
          *
          * @param target target broker
          * @param builder whole-batch request
-         * @return response future; null, exceptional completion, or an error response means fallback
+         * @return non-null response future; exceptional completion or an error response means fallback
          */
         CompletableFuture<AutomqPreparePartitionHandoffResponse> send(
             Node target,
             AutomqPreparePartitionHandoffRequest.Builder builder
         );
+    }
+
+    private static CompletableFuture<Void> failed(PartitionHandoffSendException.Reason reason) {
+        return CompletableFuture.failedFuture(new PartitionHandoffSendException(reason));
     }
 }
