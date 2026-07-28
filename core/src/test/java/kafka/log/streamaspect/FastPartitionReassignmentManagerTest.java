@@ -44,18 +44,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-/** Verifies the manager's prepare, atomic staging, destructive take, and lifecycle cleanup boundary. */
+/** Verifies the manager's send, atomic receive, destructive take, and lifecycle cleanup boundary. */
 @Tag("S3Unit")
 public class FastPartitionReassignmentManagerTest {
 
     /** Given a whole batch is staged, destructive take returns each exact entry only once. */
     @Test
-    public void testStageAndDestructiveTakeThroughManagerBoundary() {
-        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(null);
+    public void testReceiveAndDestructiveTakeThroughManagerBoundary() {
+        FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
+            null, new PartitionHandoffCache(), null, null, null);
         PartitionHandoff first = handoff(0, 10);
         PartitionHandoff second = handoff(1, 20);
 
-        assertTrue(manager.stage(List.of(first, second)));
+        assertTrue(manager.receive(List.of(first, second)));
         assertEquals(first, manager.take(first.key()).orElseThrow());
         assertTrue(manager.take(first.key()).isEmpty());
         assertEquals(second, manager.take(second.key()).orElseThrow());
@@ -63,15 +64,15 @@ public class FastPartitionReassignmentManagerTest {
 
     /** Given prepare transport fails exceptionally, manager resolves one stable fallback outcome. */
     @Test
-    public void testPrepareFailureResolvesToFallback() {
+    public void testSendFailureResolvesToFallback() {
         AtomicInteger attempts = new AtomicInteger();
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
             attempts.incrementAndGet();
             return CompletableFuture.failedFuture(new IllegalStateException("unavailable"));
-        });
+        }, new PartitionHandoffCache(), null, null,
+            (topicId, partitionId) -> new Node(2, "target", 9092));
 
-        PartitionHandoffPreparer.PrepareResult result = manager.prepare(
-            new Node(2, "target", 9092), handoff(0, 10)).join();
+        PartitionHandoffPreparer.PrepareResult result = manager.send(handoff(0, 10)).join().orElseThrow();
 
         assertEquals(1, attempts.get());
         assertFalse(result.prepared());
@@ -80,7 +81,7 @@ public class FastPartitionReassignmentManagerTest {
 
     /** Given V6 metadata has one healthy remote replica, source prepare derives that broker without caller state. */
     @Test
-    public void testPrepareSourceCloseResolvesTargetFromMetadataCache() {
+    public void testSendResolvesTargetFromMetadataCache() {
         Uuid topicId = Uuid.randomUuid();
         ListenerName listenerName = new ListenerName("INTERNAL");
         Node target = new Node(2, "target", 9092);
@@ -100,9 +101,11 @@ public class FastPartitionReassignmentManagerTest {
             assertEquals(target, node);
             attempts.incrementAndGet();
             return CompletableFuture.completedFuture(true);
-        }, metadataCache, listenerName, 1);
+        }, new PartitionHandoffCache(), null, null,
+            (resolvedTopicId, partitionId) -> FastPartitionReassignmentManager.resolveTarget(
+                metadataCache, listenerName, 1, resolvedTopicId, partitionId));
 
-        assertTrue(manager.prepareSourceClose(handoff(topicId, 0, 10)).join().orElseThrow().prepared());
+        assertTrue(manager.send(handoff(topicId, 0, 10)).join().orElseThrow().prepared());
         assertEquals(1, attempts.get());
     }
 
@@ -113,13 +116,13 @@ public class FastPartitionReassignmentManagerTest {
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager(
             null, new PartitionHandoffCache(), null, scheduler, null);
         PartitionHandoff handoff = handoff(0, 10);
-        assertTrue(manager.stage(List.of(handoff)));
+        assertTrue(manager.receive(List.of(handoff)));
 
         manager.close();
 
         assertTrue(scheduler.isShutdown());
         assertTrue(manager.take(handoff.key()).isEmpty());
-        assertFalse(manager.stage(List.of(handoff)));
+        assertFalse(manager.receive(List.of(handoff)));
     }
 
     private static PartitionHandoff handoff(int partitionId, long endOffset) {

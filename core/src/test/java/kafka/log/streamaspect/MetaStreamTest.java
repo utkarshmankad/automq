@@ -25,6 +25,7 @@ import org.apache.kafka.common.Uuid;
 import com.automq.stream.DefaultRecordBatch;
 import com.automq.stream.api.AppendResult;
 import com.automq.stream.api.RecordBatch;
+import com.automq.stream.api.Stream;
 import com.automq.stream.s3.context.AppendContext;
 
 import org.junit.jupiter.api.AfterEach;
@@ -64,7 +65,7 @@ public class MetaStreamTest {
      */
     @Test
     public void testFrozenMetaStreamRejectsMutations() {
-        MetaStream metaStream = new MetaStream(new MemoryClient.StreamImpl(1L), scheduler, "test");
+        MetaStream metaStream = ordinaryMetaStream(new MemoryClient.StreamImpl(1L));
 
         metaStream.freeze().join();
 
@@ -78,7 +79,7 @@ public class MetaStreamTest {
      */
     @Test
     public void testFreezeBuildsLatestKeyValueHandoffWithOriginalRecords() {
-        MetaStream metaStream = new MetaStream(new MemoryClient.StreamImpl(1L), scheduler, "test");
+        MetaStream metaStream = ordinaryMetaStream(new MemoryClient.StreamImpl(1L));
         MetaKeyValue oldLog = MetaKeyValue.of(MetaStream.LOG_META_KEY, ByteBuffer.wrap(new byte[] {1}));
         MetaKeyValue unknown = MetaKeyValue.of("UNKNOWN_FUTURE_KEY", ByteBuffer.wrap(new byte[] {2, 3}));
         MetaKeyValue latestLog = MetaKeyValue.of(MetaStream.LOG_META_KEY, ByteBuffer.wrap(new byte[] {4, 5, 6}));
@@ -109,7 +110,7 @@ public class MetaStreamTest {
         appendRaw(innerStream, oldA);
         appendRaw(innerStream, latestB);
         appendRaw(innerStream, latestA);
-        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test");
+        MetaStream metaStream = ordinaryMetaStream(innerStream);
         metaStream.replay();
 
         MetaStreamHandoff handoff = metaStream.freeze().join();
@@ -130,7 +131,7 @@ public class MetaStreamTest {
      */
     @Test
     public void testHandoffReplayPublishesCompleteTemporaryState() throws Exception {
-        MetaStream metaStream = new MetaStream(new MemoryClient.StreamImpl(1L), scheduler, "test");
+        MetaStream metaStream = ordinaryMetaStream(new MemoryClient.StreamImpl(1L));
         ElasticPartitionMeta partitionMeta = new ElasticPartitionMeta(11L, 12L, 13L);
         MetaKeyValue known = MetaKeyValue.of(
             MetaStream.PARTITION_META_KEY, ElasticPartitionMeta.encode(partitionMeta));
@@ -156,7 +157,7 @@ public class MetaStreamTest {
      */
     @Test
     public void testFailedHandoffReplayPublishesNoPartialState() {
-        MetaStream metaStream = new MetaStream(new MemoryClient.StreamImpl(1L), scheduler, "test");
+        MetaStream metaStream = ordinaryMetaStream(new MemoryClient.StreamImpl(1L));
         MetaKeyValue unknown = MetaKeyValue.of("UNKNOWN_FUTURE_KEY", ByteBuffer.wrap(new byte[] {7, 8}));
         MetaKeyValue invalidPartition = MetaKeyValue.of(
             MetaStream.PARTITION_META_KEY, ByteBuffer.wrap(new byte[] {1, 2, 3}));
@@ -177,7 +178,7 @@ public class MetaStreamTest {
     @Test
     public void testFreezeDrainsAdmittedAppendAndRejectsConcurrentMutations() {
         BlockingAppendStream innerStream = new BlockingAppendStream(1L);
-        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test");
+        MetaStream metaStream = ordinaryMetaStream(innerStream);
         MetaKeyValue admitted = MetaKeyValue.of("key", ByteBuffer.wrap(new byte[] {7}));
         metaStream.append(admitted);
 
@@ -204,7 +205,7 @@ public class MetaStreamTest {
     @Test
     public void testFailedFreezeCannotReturnToWritableState() {
         BlockingAppendStream innerStream = new BlockingAppendStream(1L);
-        MetaStream metaStream = new MetaStream(innerStream, scheduler, "test");
+        MetaStream metaStream = ordinaryMetaStream(innerStream);
         CompletableFuture<AppendResult> appendFuture =
             metaStream.append(MetaKeyValue.of("key", ByteBuffer.wrap(new byte[] {1})));
 
@@ -227,7 +228,7 @@ public class MetaStreamTest {
         FastPartitionReassignmentManager manager = new FastPartitionReassignmentManager((target, handoff) -> {
             prepareAttempts.incrementAndGet();
             return CompletableFuture.completedFuture(true);
-        }, (topicId, partitionId) -> new Node(2, "target", 9092));
+        }, new PartitionHandoffCache(), null, null, (topicId, partitionId) -> new Node(2, "target", 9092));
         MetaStream metaStream = new MetaStream(
             innerStream, scheduler, "test", Uuid.ZERO_UUID, 0, manager);
 
@@ -237,6 +238,11 @@ public class MetaStreamTest {
         assertEquals(1, prepareAttempts.get());
         assertEquals(2, innerStream.closeAttempts.get());
         assertTrue(metaStream.isFenced());
+    }
+
+    private MetaStream ordinaryMetaStream(Stream innerStream) {
+        return new MetaStream(innerStream, scheduler, "test", Uuid.ZERO_UUID, -1,
+            FastPartitionReassignmentManager.disabled());
     }
 
     private static void assertFrozenFailure(Runnable operation) {

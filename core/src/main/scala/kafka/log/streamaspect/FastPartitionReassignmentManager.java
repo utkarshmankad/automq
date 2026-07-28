@@ -19,17 +19,23 @@
 package kafka.log.streamaspect;
 
 import kafka.automq.zerozone.AsyncSender;
+import kafka.server.KafkaConfig;
 import kafka.server.MetadataCache;
 
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.message.UpdateMetadataRequestData.UpdateMetadataPartitionState;
+import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.network.ListenerName;
+import org.apache.kafka.common.utils.LogContext;
+import org.apache.kafka.common.utils.ThreadUtils;
+import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.metadata.BrokerRegistration;
 
 import java.util.Collection;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -46,6 +52,7 @@ import scala.Option;
 public final class FastPartitionReassignmentManager implements AutoCloseable {
     private static final FastPartitionReassignmentManager DISABLED =
         new FastPartitionReassignmentManager(null, new PartitionHandoffCache(), null, null, null);
+    private static volatile FastPartitionReassignmentManager instance = DISABLED;
 
     private final PartitionHandoffPreparer preparer;
     private final PartitionHandoffCache cache;
@@ -53,50 +60,6 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
     private final ScheduledExecutorService scheduler;
     private final TargetResolver targetResolver;
     private final AtomicBoolean closed = new AtomicBoolean();
-
-    /**
-     * Creates a manager around a test or embedded prepare boundary and a fresh target cache.
-     *
-     * @param preparer one-attempt prepare boundary, or {@code null} to force fallback
-     */
-    public FastPartitionReassignmentManager(PartitionHandoffPreparer preparer) {
-        this(preparer, new PartitionHandoffCache(), null, null, null);
-    }
-
-    FastPartitionReassignmentManager(PartitionHandoffPreparer preparer, TargetResolver targetResolver) {
-        this(preparer, new PartitionHandoffCache(), null, null, targetResolver);
-    }
-
-    /**
-     * Creates a manager that derives the current healthy singleton target from broker metadata.
-     *
-     * @param preparer one-attempt prepare boundary
-     * @param metadataCache current broker metadata
-     * @param listenerName inter-broker listener
-     * @param brokerId local broker id
-     */
-    public FastPartitionReassignmentManager(
-        PartitionHandoffPreparer preparer,
-        MetadataCache metadataCache,
-        ListenerName listenerName,
-        int brokerId
-    ) {
-        this(preparer, new PartitionHandoffCache(), null, null,
-            (topicId, partitionId) -> resolveTarget(metadataCache, listenerName, brokerId, topicId, partitionId));
-    }
-
-    FastPartitionReassignmentManager(
-        PartitionHandoffPreparer preparer,
-        PartitionHandoffCache cache,
-        AsyncSender networkSender,
-        ScheduledExecutorService scheduler,
-        MetadataCache metadataCache,
-        ListenerName listenerName,
-        int brokerId
-    ) {
-        this(preparer, cache, networkSender, scheduler,
-            (topicId, partitionId) -> resolveTarget(metadataCache, listenerName, brokerId, topicId, partitionId));
-    }
 
     FastPartitionReassignmentManager(
         PartitionHandoffPreparer preparer,
@@ -117,27 +80,67 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
         return DISABLED;
     }
 
+    /** Initializes the production singleton and all broker-lifecycle handoff resources. */
+    public static synchronized void initialize(KafkaConfig config, Metrics metrics, MetadataCache metadataCache) {
+        if (instance != DISABLED) {
+            throw new IllegalStateException("FastPartitionReassignmentManager is already initialized");
+        }
+        AsyncSender networkSender = new AsyncSender.BrokersAsyncSender(
+            config, metrics, "partition_handoff", Time.SYSTEM,
+            "AUTOMQ_PARTITION_HANDOFF", new LogContext());
+        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(
+            ThreadUtils.createThreadFactory("partition-handoff-scheduler", true));
+        instance = new FastPartitionReassignmentManager(
+            new PartitionHandoffSender(networkSender, scheduler), new PartitionHandoffCache(), networkSender, scheduler,
+            (topicId, partitionId) -> resolveTarget(
+                metadataCache, config.interBrokerListenerName(), config.nodeId(), topicId, partitionId));
+    }
+
+    /** Returns the production singleton, or the inert manager before initialization and after shutdown. */
+    public static FastPartitionReassignmentManager instance() {
+        return instance;
+    }
+
+    /** Detaches and closes the production singleton once for the current broker lifecycle. */
+    public static synchronized void shutdown() {
+        FastPartitionReassignmentManager current = instance;
+        instance = DISABLED;
+        current.close();
+    }
+
     /**
-     * Performs one prepare attempt through the lifecycle-owned sender.
+     * Derives the current healthy reassignment target and sends one immutable handoff.
      *
-     * @param target healthy reassignment target
-     * @param handoff immutable source handoff
-     * @return stable prepare outcome; missing or failed transport resolves to fallback
+     * @return empty for an ordinary close, otherwise the memoizable fast-close outcome
      */
-    public CompletableFuture<PartitionHandoffPreparer.PrepareResult> prepare(
+    public CompletableFuture<Optional<PartitionHandoffPreparer.PrepareResult>> send(PartitionHandoff handoff) {
+        if (closed.get() || preparer == null || targetResolver == null) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        Node target;
+        try {
+            target = targetResolver.resolve(handoff.key().topicId(), handoff.key().partitionId());
+        } catch (RuntimeException exception) {
+            target = null;
+        }
+        if (target == null) {
+            return CompletableFuture.completedFuture(Optional.empty());
+        }
+        return sendToTarget(target, handoff).thenApply(Optional::of);
+    }
+
+    private CompletableFuture<PartitionHandoffPreparer.PrepareResult> sendToTarget(
         Node target,
         PartitionHandoff handoff
     ) {
-        if (closed.get() || preparer == null) {
-            return CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.failure());
-        }
         try {
             if (preparer instanceof ObservablePartitionHandoffPreparer) {
                 CompletableFuture<PartitionHandoffPreparer.PrepareResult> future =
                     ((ObservablePartitionHandoffPreparer) preparer).prepareOutcome(target, handoff);
                 return future == null
                     ? CompletableFuture.completedFuture(PartitionHandoffPreparer.PrepareResult.failure())
-                    : future.exceptionally(exception -> PartitionHandoffPreparer.PrepareResult.failure());
+                    : future.handle((result, exception) -> exception == null && result != null
+                        ? result : PartitionHandoffPreparer.PrepareResult.failure());
             }
             CompletableFuture<Boolean> future = preparer.prepare(target, handoff);
             return future == null
@@ -151,41 +154,13 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
     }
 
     /**
-     * Derives the current healthy reassignment target and performs its single prepare attempt.
-     *
-     * @return empty for an ordinary close, otherwise the memoizable fast-close outcome
-     */
-    CompletableFuture<Optional<PartitionHandoffPreparer.PrepareResult>> prepareSourceClose(PartitionHandoff handoff) {
-        if (closed.get() || targetResolver == null) {
-            return CompletableFuture.completedFuture(Optional.empty());
-        }
-        Node target;
-        try {
-            target = targetResolver.resolve(handoff.key().topicId(), handoff.key().partitionId());
-        } catch (RuntimeException exception) {
-            target = null;
-        }
-        if (target == null) {
-            return CompletableFuture.completedFuture(Optional.empty());
-        }
-        CompletableFuture<PartitionHandoffPreparer.PrepareResult> prepareFuture = prepare(target, handoff);
-        return prepareFuture.handle((result, exception) -> {
-            PartitionHandoffPreparer.PrepareResult outcome = exception == null && result != null
-                ? result : PartitionHandoffPreparer.PrepareResult.failure();
-            return Optional.of(outcome);
-        });
-    }
-
-    /**
-     * Atomically stages a whole received request after validating its actual encoded body size.
+     * Atomically receives a whole decoded request into the lifecycle-owned cache.
      *
      * @param handoffs complete request contents
      * @return true only when the whole request was admitted
      */
-    public boolean stage(Collection<PartitionHandoff> handoffs) {
-        if (closed.get()
-            || PartitionHandoffSender.encodedRequestBodySize(handoffs)
-                > PartitionHandoffSender.DEFAULT_MAX_REQUEST_BODY_SIZE) {
+    public boolean receive(Collection<PartitionHandoff> handoffs) {
+        if (closed.get()) {
             return false;
         }
         return cache.putAll(handoffs);
@@ -222,7 +197,7 @@ public final class FastPartitionReassignmentManager implements AutoCloseable {
         }
     }
 
-    private static Node resolveTarget(
+    static Node resolveTarget(
         MetadataCache metadataCache,
         ListenerName listenerName,
         int brokerId,

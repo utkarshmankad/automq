@@ -356,8 +356,8 @@ class ElasticKafkaApisTest extends KafkaApisTest {
       override protected def createBrokerExtensionHandleDispatcher(ops: BrokerExtensionContext): BrokerExtensionHandleDispatcher =
         brokerDispatcherFactoryOverride.map(_(ops)).getOrElse(super.createBrokerExtensionHandleDispatcher(ops))
 
-      override protected def stagePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Boolean =
-        partitionHandoffStagerOverride.map(_(handoffs)).getOrElse(super.stagePartitionHandoffs(handoffs))
+      override protected def receivePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Boolean =
+        partitionHandoffStagerOverride.map(_(handoffs)).getOrElse(super.receivePartitionHandoffs(handoffs))
     }
     kafkaApis.setFetchListener(fetchListener)
     kafkaApis

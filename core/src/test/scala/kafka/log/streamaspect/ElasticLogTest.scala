@@ -835,8 +835,7 @@ class ElasticLogTest {
         assertUnavailableHandoffFallsBack(handoff => {
             val cache = new PartitionHandoffCache()
             assertTrue(cache.putAll(List(handoff).asJava))
-            new ElasticLogManager(new MemoryClient(), OpenStreamChecker.NOOP,
-                fastReassignmentManager(cache = cache)).shutdownNow()
+            fastReassignmentManager(cache = cache).close()
             cache
         })
     }

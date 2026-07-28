@@ -23,33 +23,27 @@ import com.automq.stream.api.Client
 import com.automq.stream.s3.Constants
 import com.automq.stream.s3.metadata.ObjectUtils
 import kafka.automq.AutoMQConfig
-import kafka.automq.zerozone.AsyncSender
 import kafka.log.UnifiedLog
 import kafka.log.streamaspect.ElasticLogManager.NAMESPACE
 import kafka.log.streamaspect.cache.FileCache
 import kafka.log.streamaspect.client.{ClientFactoryProxy, Context}
 import kafka.server.{BrokerServer, BrokerTopicStats, KafkaConfig}
 import kafka.utils.Logging
-import org.apache.kafka.common.utils.{LogContext, ThreadUtils, Time}
+import org.apache.kafka.common.utils.Time
 import org.apache.kafka.common.{TopicPartition, Uuid}
 import org.apache.kafka.server.util.Scheduler
 import org.apache.kafka.storage.internals.log.{LogConfig, LogDirFailureChannel, LogOffsetsListener, ProducerStateManagerConfig}
 import org.slf4j.LoggerFactory
 
 import java.io.File
-import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, Executors}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap}
 import scala.jdk.CollectionConverters.ConcurrentMapHasAsScala
 
 /**
- * Owns the elastic log client and all process-local partition handoff resources for one broker lifecycle.
- *
- * The fast reassignment manager creates and hides the handoff sender, target cache, and timeout scheduler; all are
- * closed together by [[shutdownNow]].
+ * Owns the elastic log client for one broker lifecycle.
  */
 class ElasticLogManager(val client: Client,
-  val openStreamChecker: OpenStreamChecker,
-  private val fastReassignmentManager: FastPartitionReassignmentManager =
-    FastPartitionReassignmentManager.disabled())
+  val openStreamChecker: OpenStreamChecker)
   extends Logging {
   this.logIdent = s"[ElasticLogManager] "
   private val elasticLogs = new ConcurrentHashMap[TopicPartition, ElasticUnifiedLog]()
@@ -91,7 +85,7 @@ class ElasticLogManager(val client: Client,
       client,
       NAMESPACE,
       openStreamChecker,
-      fastReassignmentManager,
+      FastPartitionReassignmentManager.instance(),
       OpenHint.isSnapshotRead
     )
     if (!snapshotRead) {
@@ -129,12 +123,8 @@ class ElasticLogManager(val client: Client,
   }
 
   def shutdownNow(): Unit = {
-    fastReassignmentManager.close()
     client.shutdown()
   }
-
-  private[streamaspect] def stagePartitionHandoffs(handoffs: java.util.Collection[PartitionHandoff]): Boolean =
-    fastReassignmentManager.stage(handoffs)
 
 }
 
@@ -161,20 +151,7 @@ object ElasticLogManager {
     } else {
       OpenStreamChecker.NOOP
     }
-    val fastReassignmentManager = if (broker != null) {
-      val networkSender = new AsyncSender.BrokersAsyncSender(
-        config, broker.metrics, "partition_handoff", Time.SYSTEM,
-        "AUTOMQ_PARTITION_HANDOFF", new LogContext())
-      val executor = Executors.newSingleThreadScheduledExecutor(
-        ThreadUtils.createThreadFactory("partition-handoff-scheduler", true))
-      new FastPartitionReassignmentManager(new PartitionHandoffSender(networkSender, executor),
-        new PartitionHandoffCache(), networkSender, executor, broker.metadataCache,
-        config.interBrokerListenerName, config.nodeId)
-    } else {
-      FastPartitionReassignmentManager.disabled()
-    }
-    INSTANCE = Some(new ElasticLogManager(ClientFactoryProxy.get(context), openStreamChecker,
-      fastReassignmentManager))
+    INSTANCE = Some(new ElasticLogManager(ClientFactoryProxy.get(context), openStreamChecker))
     INSTANCE.foreach(_.startup())
     ElasticLogSegment.txnCache = new FileCache(config.logDirs.head + "/" + "txnindex-cache", 100 * 1024 * 1024)
     ElasticLogSegment.timeCache = new FileCache(config.logDirs.head + "/" + "timeindex-cache", 100 * 1024 * 1024)
@@ -191,9 +168,6 @@ object ElasticLogManager {
   }
 
   def enabled(): Boolean = isEnabled
-
-  def stagePartitionHandoffs(handoffs: java.util.Collection[PartitionHandoff]): Boolean =
-    INSTANCE.exists(_.stagePartitionHandoffs(handoffs))
 
   def removeLog(topicPartition: TopicPartition, log: ElasticUnifiedLog): Unit = {
     instance().get.removeLog(topicPartition, log)

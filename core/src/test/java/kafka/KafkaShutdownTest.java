@@ -175,8 +175,7 @@ public class KafkaShutdownTest {
             storage.shutdown();
             return null;
         }).when(client).shutdown();
-        ElasticLogManager logManager = new ElasticLogManager(client, OpenStreamChecker.NOOP,
-            ElasticLogManager.$lessinit$greater$default$3());
+        ElasticLogManager logManager = new ElasticLogManager(client, OpenStreamChecker.NOOP);
         Server server = new Server() {
             @Override
             public void startup() {

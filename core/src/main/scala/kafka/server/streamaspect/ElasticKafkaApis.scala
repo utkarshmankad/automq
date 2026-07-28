@@ -7,7 +7,7 @@ import com.automq.stream.utils.threads.S3StreamThreadPoolMonitor
 import com.yammer.metrics.core.Histogram
 import kafka.automq.interceptor.{ClientIdMetadata, NoopTrafficInterceptor, ProduceRequestArgs, TrafficInterceptor}
 import kafka.coordinator.transaction.TransactionCoordinator
-import kafka.log.streamaspect.{ElasticLogManager, PartitionHandoff, ReadHint}
+import kafka.log.streamaspect.{ElasticLogManager, FastPartitionReassignmentManager, PartitionHandoff, ReadHint}
 import kafka.metrics.KafkaMetricsUtil
 import kafka.network.RequestChannel
 import kafka.server.QuotaFactory.QuotaManagers
@@ -101,9 +101,9 @@ class ElasticKafkaApis(
 
   protected def isExtensionApi(apiKey: ApiKeys): Boolean = ApiKeys.isExtensionApi(apiKey)
 
-  /** Stages one authorized handoff request through the broker-lifecycle manager. */
-  protected def stagePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Boolean =
-    ElasticLogManager.stagePartitionHandoffs(handoffs)
+  /** Receives one authorized handoff request through the broker-lifecycle manager. */
+  protected def receivePartitionHandoffs(handoffs: util.Collection[PartitionHandoff]): Boolean =
+    FastPartitionReassignmentManager.instance().receive(handoffs)
   @volatile private var fetchListener: FetchListener = FetchListener.NOOP
 
   /**
@@ -938,7 +938,7 @@ class ElasticKafkaApis(
       return
     }
     val handoffs = prepareRequest.data.handoffs.asScala.map(PartitionHandoff.fromProtocol).toList.asJava
-    val admitted = stagePartitionHandoffs(handoffs)
+    val admitted = receivePartitionHandoffs(handoffs)
     val error = if (admitted) Errors.NONE else Errors.INVALID_REQUEST
     requestHelper.sendMaybeThrottle(request, new AutomqPreparePartitionHandoffResponse(
       new AutomqPreparePartitionHandoffResponseData().setErrorCode(error.code)))

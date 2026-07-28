@@ -103,10 +103,6 @@ public class MetaStream implements Stream {
      */
     private volatile boolean replayDone;
 
-    public MetaStream(Stream innerStream, ScheduledExecutorService scheduler, String logIdent) {
-        this(innerStream, scheduler, logIdent, Uuid.ZERO_UUID, -1, FastPartitionReassignmentManager.disabled());
-    }
-
     /**
      * Creates a MetaStream with the broker-lifecycle fast reassignment seam used by close and replay.
      *
@@ -176,8 +172,7 @@ public class MetaStream implements Stream {
     }
 
     private CompletableFuture<AppendResult> appendAndTrack(MetaKeyValue kv) {
-        ByteBuffer encoded = MetaKeyValue.encode(kv);
-        CompletableFuture<AppendResult> appendFuture = appendEncoded(kv.getKey(), kv.getValue(), encoded)
+        CompletableFuture<AppendResult> appendFuture = appendEncoded(kv.getKey(), kv.getValue())
             .thenApply(result -> {
                 tryCompaction();
                 return result;
@@ -209,13 +204,13 @@ public class MetaStream implements Stream {
      *
      * @return a future of append result
      */
-    private CompletableFuture<AppendResult> appendEncoded(String key, ByteBuffer value, ByteBuffer encoded) {
-        ByteBuffer storedEncoded = copy(encoded);
+    private CompletableFuture<AppendResult> appendEncoded(String key, ByteBuffer value) {
+        ByteBuffer encoded = MetaKeyValue.encode(MetaKeyValue.of(key, value));
         CompletableFuture<AppendResult> appendFuture = innerStream.append(new DefaultRecordBatch(
             1, System.currentTimeMillis(), Collections.emptyMap(), encoded.duplicate()));
         return appendFuture.thenApply(result -> {
             synchronized (this) {
-                MetadataValue newValue = new MetadataValue(result.baseOffset(), value, storedEncoded);
+                MetadataValue newValue = new MetadataValue(result.baseOffset(), value);
                 metaCache.compute(key, (ignored, current) -> current == null || current.offset < result.baseOffset()
                     ? newValue : current);
             }
@@ -272,7 +267,7 @@ public class MetaStream implements Stream {
         preparedCloseFuture = freeze().thenCompose(handoff -> {
             PartitionHandoff partitionHandoff = new PartitionHandoff(
                 topicId, partitionId, handoff);
-            return fastReassignmentManager.prepareSourceClose(partitionHandoff)
+            return fastReassignmentManager.send(partitionHandoff)
                 .thenApply(result -> {
                     Optional<PreparedClose> prepared = result.map(outcome ->
                         new PreparedClose(partitionHandoff.key(), outcome));
@@ -401,8 +396,7 @@ public class MetaStream implements Stream {
                 for (RecordBatchWithContext context : fetchRst.recordBatchList()) {
                     try {
                         MetaKeyValue kv = MetaKeyValue.decode(Unpooled.copiedBuffer(context.rawPayload()).nioBuffer());
-                        ByteBuffer encoded = Unpooled.copiedBuffer(context.rawPayload()).nioBuffer();
-                        metaCache.put(kv.getKey(), new MetadataValue(context.baseOffset(), kv.getValue(), encoded));
+                        metaCache.put(kv.getKey(), new MetadataValue(context.baseOffset(), kv.getValue()));
                         totalValueSize += kv.getValue().remaining();
                         if (summaryEnabled) {
                             sb.append("(key: ").append(kv.getKey()).append(", offset: ").append(context.baseOffset()).append(", value size: ").append(kv.getValue().remaining()).append("); ");
@@ -445,8 +439,7 @@ public class MetaStream implements Stream {
         for (MetaStreamHandoffRecord record : handoff.records()) {
             ByteBuffer encoded = record.encodedMetaKeyValue();
             MetaKeyValue keyValue = MetaKeyValue.decode(encoded.duplicate());
-            MetadataValue metadataValue = new MetadataValue(
-                record.baseOffset(), keyValue.getValue(), encoded);
+            MetadataValue metadataValue = new MetadataValue(record.baseOffset(), keyValue.getValue());
             temporaryCache.compute(keyValue.getKey(), (ignored, current) ->
                 current == null || current.offset < record.baseOffset() ? metadataValue : current);
         }
@@ -523,7 +516,7 @@ public class MetaStream implements Stream {
             return CompletableFuture.completedFuture(null);
         }
         CompletableFuture<Void> overwriteCf = CompletableFuture.allOf(overwrite.stream()
-            .map(entry -> appendEncoded(entry.getKey(), entry.getValue().value(), entry.getValue().encoded()))
+            .map(entry -> appendEncoded(entry.getKey(), entry.getValue().value()))
             .toArray(CompletableFuture[]::new));
         OptionalLong minOffset = metaCache.values().stream().mapToLong(v -> v.offset).min();
         // await overwrite complete then trim to the minimum offset in metaCache
@@ -548,9 +541,10 @@ public class MetaStream implements Stream {
     }
 
     private synchronized MetaStreamHandoff captureFrozenHandoff() {
-        List<MetaStreamHandoffRecord> records = metaCache.values().stream()
-            .sorted(Comparator.comparingLong(value -> value.offset))
-            .map(value -> new MetaStreamHandoffRecord(value.offset, value.encoded()))
+        List<MetaStreamHandoffRecord> records = metaCache.entrySet().stream()
+            .sorted(Comparator.comparingLong(entry -> entry.getValue().offset))
+            .map(entry -> new MetaStreamHandoffRecord(entry.getValue().offset,
+                MetaKeyValue.encode(MetaKeyValue.of(entry.getKey(), entry.getValue().value()))))
             .toList();
         MetaStreamHandoff handoff = new MetaStreamHandoff(nextOffset(), records);
         state = State.FROZEN;
@@ -590,22 +584,16 @@ public class MetaStream implements Stream {
 
     static class MetadataValue {
         private final ByteBuffer value;
-        private final ByteBuffer encoded;
         final long offset;
         final long timestamp = System.currentTimeMillis();
 
-        public MetadataValue(long offset, ByteBuffer value, ByteBuffer encoded) {
+        public MetadataValue(long offset, ByteBuffer value) {
             this.offset = offset;
             this.value = copy(value).asReadOnlyBuffer();
-            this.encoded = copy(encoded).asReadOnlyBuffer();
         }
 
         public ByteBuffer value() {
             return value.duplicate();
-        }
-
-        public ByteBuffer encoded() {
-            return encoded.duplicate();
         }
     }
 

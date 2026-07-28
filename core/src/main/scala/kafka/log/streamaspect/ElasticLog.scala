@@ -19,7 +19,7 @@
 
 package kafka.log.streamaspect
 
-import com.automq.stream.api.{Client, CreateStreamOptions, KeyValue, OpenStreamOptions}
+import com.automq.stream.api.{Client, CreateStreamOptions, KeyValue, OpenStreamOptions, Stream}
 import com.automq.stream.s3.metrics.{Metrics, MetricsLevel}
 import com.automq.stream.utils.{FutureUtil, Systems}
 import io.opentelemetry.api.common.Attributes
@@ -948,7 +948,13 @@ object ElasticLog extends Logging {
         }
 
         // First, open partition meta stream with higher epoch.
-        val metaStream = openStreamWithRetry(client, metaStreamIdOpt.get, currentEpoch + 1, logIdent)
+        val metaStream = new MetaStream(
+            openStreamWithRetry(client, metaStreamIdOpt.get, currentEpoch + 1),
+            META_SCHEDULE_EXECUTOR,
+            logIdent,
+            topicId,
+            topicPartition.partition(),
+            FastPartitionReassignmentManager.disabled())
         info(s"$logIdent opened meta stream: streamId=${metaStreamIdOpt.get}, epoch=${currentEpoch + 1}")
         // fetch metas(log meta, producer snapshot, partition meta, ...) from meta stream
         val metaMap = metaStream.replay().asScala
@@ -957,7 +963,7 @@ object ElasticLog extends Logging {
             // Then, destroy log stream, time index stream, txn stream, ...
             // streamId <0 means the stream is not actually created.
             logMeta.getStreamMap.values().forEach(streamId => if (streamId >= 0) {
-                openStreamWithRetry(client, streamId, currentEpoch + 1, logIdent).destroy()
+                openStreamWithRetry(client, streamId, currentEpoch + 1).destroy()
                 info(s"$logIdent destroyed stream: streamId=$streamId, epoch=${currentEpoch + 1}")
             })
         })
@@ -967,13 +973,12 @@ object ElasticLog extends Logging {
         info(s"$logIdent Destroyed with epoch ${currentEpoch + 1}")
     }
 
-    private def openStreamWithRetry(client: Client, streamId: Long, epoch: Long, logIdent: String): MetaStream = {
+    private def openStreamWithRetry(client: Client, streamId: Long, epoch: Long): Stream = {
         client.streamClient()
             .openStream(streamId, OpenStreamOptions.builder().epoch(epoch).build())
             .exceptionally(_ => client.streamClient()
                 .openStream(streamId, OpenStreamOptions.builder().build()).join()
-            ).thenApply(stream => new MetaStream(stream, META_SCHEDULE_EXECUTOR, logIdent))
-            .join()
+            ).join()
     }
 
     private[streamaspect] def createMetaStream(client: Client, key: String, replicaCount: Int, leaderEpoch: Long,
