@@ -879,8 +879,90 @@ public class StreamControlManager {
     private ControllerResult<CommitStreamSetObjectResponseData> verifyStreamContinuous(
         List<ObjectStreamRange> streamRanges, List<StreamObject> streamObjects,
         CommitStreamSetObjectRequestData req, CommitStreamSetObjectResponseData resp) {
-        Errors continuityCheckResult = verifyStreamContinuous(
-            streamOffsetRanges(streamRanges, streamObjects), req.nodeId());
+        Errors continuityCheckResult = Errors.NONE;
+        for (StreamOffsetRange range : streamOffsetRanges(streamRanges, streamObjects)) {
+            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(range.streamId());
+            if (streamMetadata == null) {
+                continue;
+            }
+            long streamStartOffset = streamMetadata.startOffset();
+            // An object uploaded before trim may finish afterwards. Keep its metadata, but a range
+            // fully below the visible start does not advance either logical or historical state.
+            if (range.endOffset() <= streamStartOffset) {
+                continue;
+            }
+            NodeWALUncommittedOffset uncommittedOffsetRange =
+                historicalWALResponsibility(streamMetadata, req.nodeId());
+            if (uncommittedOffsetRange != null) {
+                // The sealed end prevents an old owner from committing into the next owner's range.
+                if (range.endOffset() > uncommittedOffsetRange.endOffset()) {
+                    continuityCheckResult = Errors.OFFSET_NOT_MATCHED;
+                    break;
+                }
+
+                if (uncommittedOffsetRange.startOffset() >= streamStartOffset) {
+                    // Trim has not skipped outstanding WAL data. Continue from WAL progress.
+                    if (range.startOffset() != uncommittedOffsetRange.startOffset()) {
+                        continuityCheckResult = Errors.OFFSET_NOT_MATCHED;
+                        break;
+                    }
+                    continue;
+                }
+
+                // Trim has advanced beyond WAL progress. Recovery through getOpeningStreams starts
+                // at the new visible offset.
+                if (range.startOffset() == streamStartOffset) {
+                    continue;
+                }
+
+                // An object formed before the concurrent trim may contain record batches on both
+                // sides of the trim boundary. Its end is above streamStartOffset because fully
+                // trimmed objects were handled earlier.
+                if (range.startOffset() < streamStartOffset) {
+                    continue;
+                }
+
+                continuityCheckResult = Errors.OFFSET_NOT_MATCHED;
+                break;
+            }
+            if (streamMetadata.currentState() != StreamState.OPENED) {
+                continuityCheckResult = Errors.STREAM_NOT_OPENED;
+                break;
+            }
+            RangeMetadata currentRange = streamMetadata.currentRangeMetadata();
+            if (currentRange == null) {
+                continuityCheckResult = Errors.STREAM_INNER_ERROR;
+                break;
+            }
+            if (currentRange.nodeId() != req.nodeId()) {
+                continuityCheckResult = Errors.STREAM_FENCED;
+                break;
+            }
+
+            if (streamMetadata.endOffset() > streamStartOffset) {
+                // Trim has not reached the logical end. Continue from that end without overlap.
+                if (range.startOffset() != streamMetadata.endOffset()) {
+                    continuityCheckResult = Errors.OFFSET_NOT_MATCHED;
+                    break;
+                }
+                continue;
+            }
+
+            // Trim has reached the logical end. A new upload starts at the visible offset.
+            if (range.startOffset() == streamStartOffset) {
+                continue;
+            }
+
+            // An object formed before the concurrent trim may contain record batches on both
+            // sides of the trim boundary. Its end is above streamStartOffset because fully
+            // trimmed objects were handled earlier.
+            if (range.startOffset() < streamStartOffset) {
+                continue;
+            }
+
+            continuityCheckResult = Errors.OFFSET_NOT_MATCHED;
+            break;
+        }
         if (continuityCheckResult != Errors.NONE) {
             log.error("[CommitStreamSetObject] advance check failed. streamSetObjectId={}, nodeId={}, nodeEpoch={}, error={}",
                 req.objectId(), req.nodeId(), req.nodeEpoch(), continuityCheckResult);
@@ -890,47 +972,6 @@ public class StreamControlManager {
         return null;
     }
 
-    private Errors verifyStreamContinuous(List<StreamOffsetRange> ranges, int nodeId) {
-        for (StreamOffsetRange range : ranges) {
-            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(range.streamId());
-            if (streamMetadata == null) {
-                continue;
-            }
-            long streamStartOffset = streamMetadata.startOffset();
-            if (range.endOffset() <= streamStartOffset) {
-                continue;
-            }
-            NodeWALUncommittedOffset entry = historicalWALResponsibility(streamMetadata, nodeId);
-            if (entry != null) {
-                long expectedStartOffset = Math.max(streamStartOffset, entry.startOffset());
-                boolean continuous = range.startOffset() == expectedStartOffset
-                    || entry.startOffset() <= streamStartOffset
-                        && range.startOffset() < streamStartOffset && range.endOffset() > streamStartOffset;
-                if (!continuous || range.endOffset() > entry.endOffset()) {
-                    return Errors.OFFSET_NOT_MATCHED;
-                }
-                continue;
-            }
-            if (streamMetadata.currentState() != StreamState.OPENED) {
-                return Errors.STREAM_NOT_OPENED;
-            }
-            RangeMetadata currentRange = streamMetadata.currentRangeMetadata();
-            if (currentRange == null) {
-                return Errors.STREAM_INNER_ERROR;
-            }
-            if (currentRange.nodeId() != nodeId) {
-                return Errors.STREAM_FENCED;
-            }
-            boolean continuous = range.startOffset() == streamMetadata.endOffset()
-                || streamMetadata.endOffset() == streamStartOffset
-                    && range.startOffset() < streamStartOffset && range.endOffset() > streamStartOffset;
-            if (!continuous) {
-                return Errors.OFFSET_NOT_MATCHED;
-            }
-        }
-        return Errors.NONE;
-    }
-
     private List<ApiMessageAndVersion> generateNodeWALUncommittedOffsetsRecords(
         List<ObjectStreamRange> streamRanges, List<StreamObject> streamObjects, int nodeId
     ) {
@@ -938,17 +979,29 @@ public class StreamControlManager {
         if (nodeMetadata == null) {
             return Collections.emptyList();
         }
+        Map<Long, Long> committedEndOffsets = streamOffsetRanges(streamRanges, streamObjects).stream()
+            .collect(Collectors.toMap(StreamOffsetRange::streamId, StreamOffsetRange::endOffset, Math::max));
         List<NodeWALUncommittedOffset> offsets = new ArrayList<>();
-        for (StreamOffsetRange range : streamOffsetRanges(streamRanges, streamObjects)) {
-            NodeWALUncommittedOffset entry = nodeMetadata.uncommittedOffsets().get(range.streamId());
-            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(range.streamId());
-            if (entry == null || streamMetadata != null && historicalWALResponsibility(streamMetadata, nodeId) == null) {
+        // Historical responsibilities are normally empty and remain non-empty only until the old
+        // owner's WAL is committed. Scan them all so any later normal WAL commit by this node also
+        // removes entries made inactive by trim or stream deletion.
+        for (NodeWALUncommittedOffset uncommittedOffsetRange : nodeMetadata.uncommittedOffsets().values()) {
+            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(uncommittedOffsetRange.streamId());
+            if (streamMetadata == null || historicalWALResponsibility(streamMetadata, nodeId) == null) {
+                offsets.add(new NodeWALUncommittedOffset(uncommittedOffsetRange.streamId(),
+                    uncommittedOffsetRange.endOffset(), uncommittedOffsetRange.endOffset()));
                 continue;
             }
-            if (streamMetadata == null || range.endOffset() == entry.endOffset()) {
-                offsets.add(new NodeWALUncommittedOffset(entry.streamId(), entry.endOffset(), entry.endOffset()));
-            } else if (range.endOffset() > streamMetadata.startOffset()) {
-                offsets.add(new NodeWALUncommittedOffset(entry.streamId(), range.endOffset(), entry.endOffset()));
+            Long committedEndOffset = committedEndOffsets.get(uncommittedOffsetRange.streamId());
+            if (committedEndOffset == null) {
+                continue;
+            }
+            if (committedEndOffset == uncommittedOffsetRange.endOffset()) {
+                offsets.add(new NodeWALUncommittedOffset(uncommittedOffsetRange.streamId(),
+                    uncommittedOffsetRange.endOffset(), uncommittedOffsetRange.endOffset()));
+            } else if (committedEndOffset > streamMetadata.startOffset()) {
+                offsets.add(new NodeWALUncommittedOffset(uncommittedOffsetRange.streamId(), committedEndOffset,
+                    uncommittedOffsetRange.endOffset()));
             }
         }
         return NodeWALUncommittedOffsetsRecords.create(nodeId, offsets);
@@ -968,11 +1021,14 @@ public class StreamControlManager {
         if (nodeMetadata == null) {
             return null;
         }
-        NodeWALUncommittedOffset entry = nodeMetadata.uncommittedOffsets().get(streamMetadata.streamId());
-        if (entry == null || Math.max(streamMetadata.startOffset(), entry.startOffset()) >= entry.endOffset()) {
+        NodeWALUncommittedOffset uncommittedOffsetRange =
+            nodeMetadata.uncommittedOffsets().get(streamMetadata.streamId());
+        if (uncommittedOffsetRange == null
+            || Math.max(streamMetadata.startOffset(), uncommittedOffsetRange.startOffset())
+                >= uncommittedOffsetRange.endOffset()) {
             return null;
         }
-        return entry;
+        return uncommittedOffsetRange;
     }
 
     private static List<StreamOffsetRange> streamOffsetRanges(
@@ -1392,31 +1448,32 @@ public class StreamControlManager {
         Set<Long> returnedStreamIds = streamStatusList.stream()
             .map(StreamMetadata::streamId)
             .collect(Collectors.toSet());
-        for (NodeWALUncommittedOffset entry : nodeMetadata.uncommittedOffsets().values()) {
-            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(entry.streamId());
+        for (NodeWALUncommittedOffset uncommittedOffsetRange : nodeMetadata.uncommittedOffsets().values()) {
+            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(uncommittedOffsetRange.streamId());
             if (streamMetadata == null) {
                 continue;
             }
-            long recoveryStartOffset = Math.max(streamMetadata.startOffset(), entry.startOffset());
-            if (recoveryStartOffset >= entry.endOffset()) {
+            long recoveryStartOffset = Math.max(streamMetadata.startOffset(), uncommittedOffsetRange.startOffset());
+            if (recoveryStartOffset >= uncommittedOffsetRange.endOffset()) {
                 continue;
             }
             List<RangeMetadata> matchingRanges = streamMetadata.ranges().values().stream()
                 .filter(range -> range.nodeId() == nodeId)
                 .filter(range -> range.startOffset() <= recoveryStartOffset
                     && recoveryStartOffset < range.endOffset())
-                .filter(range -> range.endOffset() == entry.endOffset())
+                .filter(range -> range.endOffset() == uncommittedOffsetRange.endOffset())
                 .collect(Collectors.toList());
-            if (matchingRanges.size() != 1 || !returnedStreamIds.add(entry.streamId())) {
+            if (matchingRanges.size() != 1 || !returnedStreamIds.add(uncommittedOffsetRange.streamId())) {
                 log.error("[GetOpeningStreams] historical WAL responsibility has no unique range. "
                         + "nodeId={}, streamId={}, recoveryStartOffset={}, entryEndOffset={}, matches={}",
-                    nodeId, entry.streamId(), recoveryStartOffset, entry.endOffset(), matchingRanges);
+                    nodeId, uncommittedOffsetRange.streamId(), recoveryStartOffset,
+                    uncommittedOffsetRange.endOffset(), matchingRanges);
                 streamStatusList.clear();
                 return Errors.STREAM_INNER_ERROR;
             }
             RangeMetadata range = matchingRanges.get(0);
             streamStatusList.add(new StreamMetadata()
-                .setStreamId(entry.streamId())
+                .setStreamId(uncommittedOffsetRange.streamId())
                 .setEpoch(range.epoch())
                 .setStartOffset(streamMetadata.startOffset())
                 .setEndOffset(recoveryStartOffset));

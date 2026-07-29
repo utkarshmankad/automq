@@ -1196,6 +1196,7 @@ public class StreamControlManagerTest {
         registerAlwaysSuccessEpoch(BROKER0);
         registerAlwaysSuccessEpoch(BROKER1);
         createAndOpenStream(BROKER0, EPOCH0);
+        createAndOpenStream(BROKER0, EPOCH0);
         replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
             .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
         openStream(BROKER1, EPOCH1, STREAM0);
@@ -1226,6 +1227,24 @@ public class StreamControlManagerTest {
         assertEquals(100L, manager.streamsMetadata().get(STREAM0).endOffset());
         assertEquals(new NodeWALUncommittedOffset(STREAM0, 60L, 100L),
             manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+
+        replay(manager, manager.trimStream(BROKER1, BROKER_EPOCH0, new TrimStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH1).setNewStartOffset(100L)).records());
+        ControllerResult<CommitStreamSetObjectResponseData> afterFullTrim = manager.commitStreamSetObject(
+            new CommitStreamSetObjectRequestData()
+                .setNodeId(BROKER0)
+                .setNodeEpoch(1L)
+                .setObjectId(23L)
+                .setObjectSize(999L)
+                .setOrderId(23L)
+                .setObjectStreamRanges(List.of(new ObjectStreamRange()
+                    .setStreamId(STREAM1)
+                    .setStreamEpoch(EPOCH0)
+                    .setStartOffset(0L)
+                    .setEndOffset(10L))));
+        assertEquals(Errors.NONE.code(), afterFullTrim.response().errorCode());
+        replay(manager, afterFullTrim.records());
+        assertNull(manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
     }
 
     @Test
