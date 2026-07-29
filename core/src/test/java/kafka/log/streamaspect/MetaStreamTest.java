@@ -273,9 +273,9 @@ public class MetaStreamTest {
         assertTrue(metaStream.isFenced());
     }
 
-    /** Prepare fallback force-compacts metadata history before closing the inner stream. */
+    /** Send fallback force-compacts metadata history before closing the inner stream. */
     @Test
-    public void testPrepareFallbackForceCompactsBeforeClose() throws Exception {
+    public void testSendFallbackForceCompactsBeforeClose() throws Exception {
         MemoryClient.StreamImpl innerStream = new MemoryClient.StreamImpl(1L);
         MetaKeyValue oldA = MetaKeyValue.of("A", ByteBuffer.wrap(new byte[] {1}));
         MetaKeyValue latestB = MetaKeyValue.of("B", ByteBuffer.wrap(new byte[] {2}));

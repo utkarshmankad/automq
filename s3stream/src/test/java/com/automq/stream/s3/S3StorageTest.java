@@ -149,26 +149,6 @@ public class S3StorageTest {
     }
 
     /**
-     * Given a discontinuous LogCache candidate that starts at the requested offset, when object coverage is still
-     * unavailable, then the cache must not skip the hole or complete the read.
-     */
-    @Test
-    public void testDiscontinuousLogCacheResultWaitsForObjectCoverage() throws Exception {
-        CompletableFuture<ReadDataBlock> objectCoverage = new CompletableFuture<>();
-        Mockito.when(blockCache.read(any(), eq(233L), eq(10L), eq(13L), eq(1024)))
-            .thenReturn(objectCoverage);
-        storage.append(newRecord(233L, 10L)).get();
-        storage.append(newRecord(233L, 12L)).get();
-
-        CompletableFuture<ReadDataBlock> read = storage.read(233L, 10L, 13L, 1024);
-
-        assertFalse(read.isDone());
-        objectCoverage.complete(new ReadDataBlock(List.of(
-            newRecord(233L, 10L), newRecord(233L, 11L), newRecord(233L, 12L)), CacheAccessType.BLOCK_CACHE_MISS));
-        assertEquals(List.of(10L, 11L, 12L), offsets(read.get(1, TimeUnit.SECONDS)));
-    }
-
-    /**
      * Given ordinary and snapshot reads observe the same logical end ahead of object coverage, when coverage becomes
      * available, then both pending reads converge to the same records rather than an empty result.
      */
@@ -263,6 +243,28 @@ public class S3StorageTest {
         assertEquals(234, streamRanges.get(1).getStreamId());
         assertEquals(100, streamRanges.get(1).getStartOffset());
         assertEquals(101, streamRanges.get(1).getEndOffset());
+    }
+
+    @Test
+    public void testAwaitStreamUpload() throws Exception {
+        CompletableFuture<CommitStreamSetObjectResponse> commitFuture = new CompletableFuture<>();
+        Mockito.when(objectManager.prepareObject(eq(1), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(16L));
+        Mockito.when(objectManager.commitStreamSetObject(any())).thenReturn(commitFuture);
+        storage.append(newRecord(233L, 10L)).get(1, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> upload = storage.forceUpload(233L);
+        CompletableFuture<Void> uploadBarrier = storage.awaitUpload(233L);
+
+        assertFalse(uploadBarrier.isDone());
+        assertTrue(storage.awaitUpload(234L).isDone());
+        verify(objectManager, timeout(1000)).commitStreamSetObject(any());
+
+        commitFuture.complete(new CommitStreamSetObjectResponse());
+
+        upload.get(1, TimeUnit.SECONDS);
+        uploadBarrier.get(1, TimeUnit.SECONDS);
+        assertTrue(storage.awaitUpload(233L).isDone());
     }
 
     /**

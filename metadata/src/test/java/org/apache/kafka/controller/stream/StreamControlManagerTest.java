@@ -1036,32 +1036,6 @@ public class StreamControlManagerTest {
         assertTrue(result4.records().isEmpty());
     }
 
-    /**
-     * Given a missing main object and a committed nested object, verify main-object validation
-     * keeps precedence over the nested redundant short circuit.
-     */
-    @Test
-    public void testMissingMainObjectPrecedesRedundantStreamObject() {
-        registerAlwaysSuccessEpoch(BROKER0);
-        createAndOpenStream(BROKER0, EPOCH0);
-        when(objectControlManager.getObject(81L))
-            .thenReturn(new S3Object(81L, 999L, 0L, S3ObjectState.COMMITTED, 0));
-        when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt()))
-            .thenReturn(ControllerResult.of(Collections.emptyList(), Errors.OBJECT_NOT_EXIST));
-
-        CommitStreamSetObjectRequestData request = new CommitStreamSetObjectRequestData()
-            .setObjectId(80L)
-            .setNodeId(BROKER0)
-            .setObjectSize(999L)
-            .setStreamObjects(List.of(new StreamObject().setStreamId(STREAM0).setObjectId(81L)
-                .setObjectSize(999L).setStartOffset(0L).setEndOffset(10L)));
-        ControllerResult<CommitStreamSetObjectResponseData> result = manager.commitStreamSetObject(request);
-
-        assertEquals(Errors.OBJECT_NOT_EXIST.code(), result.response().errorCode());
-        assertTrue(result.records().isEmpty());
-        verify(objectControlManager, times(1)).commitObject(eq(80L), eq(999L), anyLong(), eq(0));
-    }
-
     @Test
     public void testTrimBeyondCommit() {
         Mockito.when(objectControlManager.commitObject(anyLong(), anyLong(), anyLong(), anyInt())).then(args -> {

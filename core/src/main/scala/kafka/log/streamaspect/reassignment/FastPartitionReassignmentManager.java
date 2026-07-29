@@ -44,7 +44,7 @@ import scala.Option;
  * <p>The manager is the only broker runtime boundary for sending, receiving, and destructively consuming handoff
  * hints. It also owns the sender's network resources and discards all ephemeral target state on close.
  * Handoffs remain optional performance hints; every unsuccessful send or take requires metadata-stream fallback by
- * {@link MetaStream}.
+ * {@link kafka.log.streamaspect.MetaStream}.
  */
 public abstract class FastPartitionReassignmentManager implements AutoCloseable {
     private static final FastPartitionReassignmentManager DISABLED =

@@ -255,7 +255,7 @@ public class MetaStream implements Stream {
     }
 
     @Override
-    public CompletableFuture<Void> destroy() {
+    public synchronized CompletableFuture<Void> destroy() {
         if (compactionFuture != null) {
             compactionFuture.cancel(false);
         }

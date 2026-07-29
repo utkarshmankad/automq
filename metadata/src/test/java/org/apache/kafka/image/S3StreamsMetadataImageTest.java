@@ -258,10 +258,6 @@ public class S3StreamsMetadataImageTest {
     public void testNodeWALUncommittedOffsetSnapshotRoundTripAndChunking() {
         S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
         delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER0));
-        for (long streamId = 0; streamId < 10_002; streamId++) {
-            long startOffset = streamId == STREAM0 || streamId == STREAM1 ? 100L : 0L;
-            delta.replay(new S3StreamRecord().setStreamId(streamId).setStartOffset(startOffset));
-        }
         List<NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset> entries = new ArrayList<>();
         for (long streamId = 0; streamId < 10_002; streamId++) {
             long endOffset = streamId == STREAM1 ? 50L : 200L;

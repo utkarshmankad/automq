@@ -72,9 +72,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -86,6 +88,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -96,13 +99,7 @@ import io.opentelemetry.instrumentation.annotations.WithSpan;
 
 import static com.automq.stream.s3.ByteBufAlloc.ENCODE_RECORD;
 
-/**
- * Owns the broker-local WAL, upload pipeline, and read caches for shared stream storage.
- *
- * <p>Shutdown establishes the append admission boundary, drains every append accepted before that boundary through
- * object commit and WAL trim, and only then closes the WAL and executors. A drain failure leaves the WAL open for
- * recovery.
- */
+/** Owns the broker-local WAL, upload pipeline, and read caches for shared stream storage. */
 public class S3Storage implements Storage {
     private static final Logger LOGGER = LoggerFactory.getLogger(S3Storage.class);
     private static final Metrics.LongGaugeBundle.LongGauge DELTA_WAL_CACHE_SIZE = Metrics.instance()
@@ -194,9 +191,12 @@ public class S3Storage implements Storage {
     private volatile double maxDataWriteRate = 0.0;
 
     private final AtomicLong pendingUploadBytes = new AtomicLong(0L);
-    private final Object lifecycleLock = new Object();
+    private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock();
+    private final Lock lifecycleReadLock = lifecycleLock.readLock();
+    private final Lock lifecycleWriteLock = lifecycleLock.writeLock();
     private boolean shutdownStarted = false;
-    private final List<CompletableFuture<Void>> pendingAppends = new CopyOnWriteArrayList<>();
+    private final Set<CompletableFuture<Void>> inflightAppends = ConcurrentHashMap.newKeySet();
+    private final Map<Long, CompletableFuture<Void>> pendingStreamUploads = new ConcurrentHashMap<>();
 
     @SuppressWarnings("this-escape")
     public S3Storage(Config config, WriteAheadLog deltaWAL, StreamManager streamManager, ObjectManager objectManager,
@@ -345,24 +345,20 @@ public class S3Storage implements Storage {
     /**
      * Rejects new appends and drains accepted WAL work without a storage-local timeout.
      *
-     * <p>If append drain, object upload, object commit, or WAL trim fails, teardown fails before closing the WAL so a
-     * later broker recovery can replay the preserved input.
+     * <p>Shutdown establishes the append admission boundary, drains every append accepted before that boundary through
+     * object commit and WAL trim, and only then closes the WAL and executors. If the drain fails, teardown stops before
+     * closing the WAL so a later broker recovery can replay the preserved input.
      */
     @Override
     public void shutdown() {
-        synchronized (lifecycleLock) {
+        lifecycleWriteLock.lock();
+        try {
             shutdownStarted = true;
+        } finally {
+            lifecycleWriteLock.unlock();
         }
+        CompletableFuture.allOf(inflightAppends.toArray(new CompletableFuture[0])).join();
         drainBackoffTask.cancel(false);
-        while (!backoffRecords.isEmpty()) {
-            forceUpload().join();
-            delayTrim.flush();
-            WalWriteRequest request = backoffRecords.peek();
-            if (request != null && !append0(request.context, request, true)) {
-                backoffRecords.poll();
-            }
-        }
-        CompletableFuture.allOf(pendingAppends.toArray(new CompletableFuture[0])).join();
         forceUpload().join();
         delayTrim.close();
         deltaWAL.shutdownGracefully();
@@ -396,16 +392,19 @@ public class S3Storage implements Storage {
         final long startTime = System.nanoTime();
         CompletableFuture<Void> cf = new CompletableFuture<>();
         WalWriteRequest writeRequest = new WalWriteRequest(streamRecord, null, cf, context);
-        synchronized (lifecycleLock) {
+        lifecycleReadLock.lock();
+        try {
             if (shutdownStarted) {
                 cf.completeExceptionally(new IOException("S3Storage is shutdown"));
             } else {
-                pendingAppends.add(cf);
+                inflightAppends.add(cf);
                 append0(context, writeRequest, false);
             }
+        } finally {
+            lifecycleReadLock.unlock();
         }
         return cf.whenComplete((nil, ex) -> {
-            pendingAppends.remove(cf);
+            inflightAppends.remove(cf);
             streamRecord.release();
             APPEND_STORAGE_LATENCY.record(TimerUtil.timeElapsedSince(startTime, TimeUnit.NANOSECONDS));
         });
@@ -492,21 +491,16 @@ public class S3Storage implements Storage {
 
     private void tryDrainBackoffRecords() {
         try {
-            synchronized (lifecycleLock) {
-                if (shutdownStarted) {
-                    return;
+            for (; ; ) {
+                WalWriteRequest request = backoffRecords.peek();
+                if (request == null) {
+                    break;
                 }
-                for (; ; ) {
-                    WalWriteRequest request = backoffRecords.peek();
-                    if (request == null) {
-                        break;
-                    }
-                    if (append0(request.context, request, true)) {
-                        LOGGER.warn("try drain backoff record fail, still backoff");
-                        break;
-                    }
-                    backoffRecords.poll();
+                if (append0(request.context, request, true)) {
+                    LOGGER.warn("try drain backoff record fail, still backoff");
+                    break;
                 }
+                backoffRecords.poll();
             }
         } catch (Throwable e) {
             LOGGER.error("[UNEXPECTED] tryDrainBackoffRecords fail", e);
@@ -540,12 +534,8 @@ public class S3Storage implements Storage {
         @SpanAttribute int maxBytes) {
         LogCache firstCache = context.readOptions().snapshotRead() ? snapshotReadCache : deltaWALCache;
         List<StreamRecordBatch> logCacheRecords = firstCache.get(context, streamId, startOffset, endOffset, maxBytes);
-        if (isFullLogCacheHit(logCacheRecords, startOffset, endOffset, maxBytes)) {
-            return CompletableFuture.completedFuture(new ReadDataBlock(logCacheRecords, CacheAccessType.DELTA_WAL_CACHE_HIT));
-        }
         if (!logCacheRecords.isEmpty() && logCacheRecords.get(0).getBaseOffset() <= startOffset) {
-            releaseRecords(logCacheRecords);
-            logCacheRecords.clear();
+            return CompletableFuture.completedFuture(new ReadDataBlock(logCacheRecords, CacheAccessType.DELTA_WAL_CACHE_HIT));
         }
         if (context.readOptions().fastRead()) {
             // fast read fail fast when need read from block cache.
@@ -593,37 +583,16 @@ public class S3Storage implements Storage {
         });
     }
 
-    private boolean isFullLogCacheHit(List<StreamRecordBatch> records, long startOffset, long endOffset,
-        int maxBytes) {
-        if (records.isEmpty() || records.get(0).getBaseOffset() > startOffset) {
-            return false;
-        }
-        long cacheEndOffset = continuousEndOffset(records);
-        if (cacheEndOffset == -1L) {
-            return false;
-        }
-        long size = 0;
-        for (StreamRecordBatch record : records) {
-            size += record.size();
-        }
-        return cacheEndOffset >= endOffset || size >= maxBytes;
-    }
-
     private void continuousCheck(List<StreamRecordBatch> records) {
-        if (!records.isEmpty() && continuousEndOffset(records) == -1L) {
-            throw new IllegalArgumentException(String.format("Continuous check failed, records: %s", records));
-        }
-    }
-
-    private long continuousEndOffset(List<StreamRecordBatch> records) {
-        long expectedStartOffset = records.isEmpty() ? -1L : records.get(0).getBaseOffset();
+        long expectedStartOffset = -1L;
         for (StreamRecordBatch record : records) {
-            if (record.getBaseOffset() != expectedStartOffset) {
-                return -1L;
+            if (expectedStartOffset == -1L || record.getBaseOffset() == expectedStartOffset) {
+                expectedStartOffset = record.getLastOffset();
+            } else {
+                throw new IllegalArgumentException(String.format("Continuous check failed, expected offset: %d," +
+                    " actual: %d, records: %s", expectedStartOffset, record.getBaseOffset(), records));
             }
-            expectedStartOffset = record.getLastOffset();
         }
-        return expectedStartOffset;
     }
 
     /**
@@ -713,6 +682,9 @@ public class S3Storage implements Storage {
     public CompletableFuture<Void> forceUpload(long streamId) {
         final long startTime = System.nanoTime();
         CompletableFuture<Void> cf = new CompletableFuture<>();
+        if (streamId != LogCache.MATCH_ALL_STREAMS) {
+            pendingStreamUploads.put(streamId, cf);
+        }
         // Wait for a while to group force upload tasks.
         forceUploadTicker.tick().whenComplete((nil, ex) -> {
             FORCE_UPLOAD_WAL_AWAIT_LATENCY.record(TimerUtil.timeElapsedSince(startTime, TimeUnit.NANOSECONDS));
@@ -722,9 +694,18 @@ public class S3Storage implements Storage {
                 .filter(it -> it.cache.containsStream(streamId))
                 .map(it -> it.cf).toArray(CompletableFuture[]::new)), cf);
         });
-        cf.whenComplete((nil, ex) -> FORCE_UPLOAD_WAL_COMPLETE_LATENCY.record(
-            TimerUtil.timeElapsedSince(startTime, TimeUnit.NANOSECONDS)));
+        cf.whenComplete((nil, ex) -> {
+            FORCE_UPLOAD_WAL_COMPLETE_LATENCY.record(TimerUtil.timeElapsedSince(startTime, TimeUnit.NANOSECONDS));
+            if (ex == null && streamId != LogCache.MATCH_ALL_STREAMS) {
+                pendingStreamUploads.remove(streamId, cf);
+            }
+        });
         return cf;
+    }
+
+    @Override
+    public CompletableFuture<Void> awaitUpload(long streamId) {
+        return pendingStreamUploads.getOrDefault(streamId, CompletableFuture.completedFuture(null));
     }
 
     private void handleAppendCallback(WalWriteRequest request) {

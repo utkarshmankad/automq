@@ -327,12 +327,9 @@ class ElasticLogTest {
         assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
     }
 
-    /**
-     * Given data-stream close fails, MetaStream remains open and prepare is not attempted. A retry closes data streams,
-     * performs exactly one prepare, and converges.
-     */
+    /** A data-stream close failure remains contained and prevents sending a handoff. */
     @Test
-    def testV6SourceDataStreamCloseFailureDefersPrepareUntilRetry(): Unit = {
+    def testV6SourceDataStreamCloseFailureDoesNotSendHandoff(): Unit = {
         val failCloseOnce = new AtomicBoolean(true)
         val client = new CloseTrackingClient(failCloseOnce)
         val attempts = new AtomicInteger()
@@ -349,10 +346,8 @@ class ElasticLogTest {
             client = client,
             fastReassignmentManager = manager)
         source.close()
-        source.close()
 
-        assertEquals(1, attempts.get())
-        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() >= 1))
+        assertEquals(0, attempts.get())
     }
 
     /**

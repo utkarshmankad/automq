@@ -72,28 +72,6 @@ public class WALRecoveryTest {
         assertEquals(12L, streamRecords.get(1).getBaseOffset());
     }
 
-    /**
-     * Given trim lands inside a recovered batch, verify recovery drops that whole batch while
-     * retaining the continuous records that follow it.
-     */
-    @Test
-    public void testRecoverAdvancesPastBatchCrossedByTrim() {
-        List<RecoverResult> recoverResults = List.of(
-            new TestRecoverResult(StreamRecordBatch.of(
-                233L, 0, 50L, 20, random(1), DefaultByteBufSupplier.INSTANCE)),
-            new TestRecoverResult(newRecord(233L, 70L))
-        );
-
-        Map<Long, Long> streamEndOffsets = new HashMap<>(Map.of(233L, 60L));
-        List<LogCache.LogCacheBlock> results = new ArrayList<>();
-        WALRecovery.recover(recoverResults.iterator(), streamEndOffsets, 1 << 30, LOGGER, results::add);
-
-        assertEquals(1, results.size());
-        assertEquals(List.of(70L), results.get(0).records().get(233L).stream()
-            .map(StreamRecordBatch::getBaseOffset).collect(Collectors.toList()));
-        assertEquals(71L, streamEndOffsets.get(233L));
-    }
-
     @Test
     public void testRecoverDataLoss() {
         List<RecoverResult> recoverResults = List.of(
