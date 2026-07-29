@@ -896,18 +896,13 @@ public class S3Storage implements Storage {
     class DelayTrim {
         private final long delayMillis;
         private final BlockingQueue<Pair<RecordOffset, CompletableFuture<Void>>> offsets = new LinkedBlockingQueue<>();
-        private final List<CompletableFuture<Void>> inflightTrims = new CopyOnWriteArrayList<>();
-        private boolean closed = false;
+        private final Set<CompletableFuture<Void>> inflightTrims = ConcurrentHashMap.newKeySet();
 
         public DelayTrim(long delayMillis) {
             this.delayMillis = delayMillis;
         }
 
-        public synchronized void trim(RecordOffset recordOffset, CompletableFuture<Void> cf) {
-            if (closed) {
-                cf.completeExceptionally(new IllegalStateException("WAL trim is closed"));
-                return;
-            }
+        public void trim(RecordOffset recordOffset, CompletableFuture<Void> cf) {
             inflightTrims.add(cf);
             cf.whenComplete((nil, ex) -> inflightTrims.remove(cf));
             Pair<RecordOffset, CompletableFuture<Void>> trim = Pair.of(recordOffset, cf);
@@ -922,10 +917,7 @@ public class S3Storage implements Storage {
         }
 
         private void run() {
-            Pair<RecordOffset, CompletableFuture<Void>> trim;
-            synchronized (this) {
-                trim = offsets.poll();
-            }
+            Pair<RecordOffset, CompletableFuture<Void>> trim = offsets.poll();
             if (trim == null) {
                 return;
             }
@@ -937,22 +929,9 @@ public class S3Storage implements Storage {
             FutureUtil.propagate(deltaWAL.trim(trim.getKey()), trim.getValue());
         }
 
-        public void flush() {
-            flush(false);
-        }
-
         public void close() {
-            flush(true);
-        }
-
-        private void flush(boolean close) {
             List<Pair<RecordOffset, CompletableFuture<Void>>> pending = new ArrayList<>();
-            synchronized (this) {
-                if (close) {
-                    closed = true;
-                }
-                offsets.drainTo(pending);
-            }
+            offsets.drainTo(pending);
             pending.forEach(this::run);
             CompletableFuture.allOf(inflightTrims.toArray(new CompletableFuture[0])).join();
         }

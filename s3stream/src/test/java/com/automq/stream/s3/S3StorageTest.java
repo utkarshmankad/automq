@@ -320,6 +320,28 @@ public class S3StorageTest {
         verify(wal).shutdownGracefully();
     }
 
+    /** Shutdown keeps the WAL open until a trim that has already started completes. */
+    @Test
+    public void testShutdownWaitsForInflightTrimBeforeClosingWal() throws Exception {
+        CompletableFuture<Void> trimFuture = new CompletableFuture<>();
+        Mockito.when(objectManager.prepareObject(eq(1), anyLong()))
+            .thenReturn(CompletableFuture.completedFuture(16L));
+        Mockito.when(objectManager.commitStreamSetObject(any()))
+            .thenReturn(CompletableFuture.completedFuture(new CommitStreamSetObjectResponse()));
+        Mockito.doReturn(trimFuture).when(wal).trim(any());
+        storage.append(newRecord(233L, 10L)).get(1, TimeUnit.SECONDS);
+
+        CompletableFuture<Void> shutdownFuture = CompletableFuture.runAsync(storage::shutdown);
+
+        verify(wal, timeout(1000)).trim(any());
+        assertFalse(shutdownFuture.isDone());
+        verify(wal, never()).shutdownGracefully();
+
+        trimFuture.complete(null);
+        shutdownFuture.get(1, TimeUnit.SECONDS);
+        verify(wal).shutdownGracefully();
+    }
+
     /**
      * Given an append was admitted before shutdown but backed off before entering the WAL, when storage shuts down,
      * then the accepted append enters the WAL and commits instead of being rejected at the shutdown boundary.
