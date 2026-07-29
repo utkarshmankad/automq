@@ -344,14 +344,12 @@ public class StreamControlManager {
             resp.setErrorCode(Errors.STREAM_NOT_CLOSED.code());
             return ControllerResult.of(Collections.emptyList(), resp);
         }
-        // AutoMQ inject start
         if (hasActiveWALResponsibility(streamMetadata, nodeId)) {
             resp.setErrorCode(Errors.STREAM_NOT_CLOSED.code());
             log.warn("[OpenStream] node has active historical WAL responsibility. streamId={}, nodeId={}, nodeEpoch={}",
                 streamId, nodeId, nodeEpoch);
             return ControllerResult.of(Collections.emptyList(), resp);
         }
-        // AutoMQ inject end
         int currentRangeOwner = streamMetadata.currentRangeOwner();
         if (nodeId != currentRangeOwner && lockedNodes.contains(currentRangeOwner)) {
             // Forbidden other nodes to open the stream if the last range is owned by a locked node
@@ -380,10 +378,8 @@ public class StreamControlManager {
             s3StreamRecord.setTags(tags);
         }
         records.add(new ApiMessageAndVersion(s3StreamRecord, autoMQVersion.streamRecordVersion()));
-        // AutoMQ inject start
         // get new range's start offset
         long nextRangeStartOffset = streamMetadata.endOffset();
-        // AutoMQ inject end
         if (newRangeIndex > 0) {
             // means that the new range is not the first range in stream, get the last range's end offset
             RangeMetadata lastRangeMetadata = streamMetadata.ranges().get(streamMetadata.currentRangeIndex());
@@ -439,7 +435,6 @@ public class StreamControlManager {
             resp.setErrorCode(Errors.STREAM_FENCED.code());
             return ControllerResult.of(Collections.emptyList(), resp);
         }
-        // AutoMQ inject start
         if (hasActiveWALResponsibility(streamMetadata, (int) nodeId)) {
             resp.setErrorCode(Errors.STREAM_NOT_CLOSED.code());
             log.warn("[OpenStream] node has active historical WAL responsibility. streamId={}, nodeId={}, nodeEpoch={}",
@@ -449,7 +444,6 @@ public class StreamControlManager {
         // epoch equals, node equals, regard it as redundant open operation, just return success
         resp.setStartOffset(streamMetadata.startOffset());
         resp.setNextOffset(streamMetadata.endOffset());
-        // AutoMQ inject end
         List<ApiMessageAndVersion> records = new ArrayList<>();
         if (streamMetadata.currentState() == StreamState.CLOSED) {
             records.add(new ApiMessageAndVersion(new S3StreamRecord()
@@ -524,12 +518,10 @@ public class StreamControlManager {
         }
         StreamRuntimeMetadata streamMetadata = this.streamsMetadata.get(streamId);
         if (streamMetadata.currentState() == StreamState.CLOSED) {
-            // AutoMQ inject start
             if (request.endOffset() >= 0
                 && request.endOffset() != streamMetadata.currentRangeMetadata().endOffset()) {
                 resp.setErrorCode(Errors.OFFSET_NOT_MATCHED.code());
             }
-            // AutoMQ inject end
             return ControllerResult.of(Collections.emptyList(), resp);
         }
         long closeEndOffset = request.endOffset();
@@ -572,7 +564,6 @@ public class StreamControlManager {
         return ControllerResult.atomicOf(records, resp);
     }
 
-    // AutoMQ inject start
     private boolean hasActiveWALResponsibility(StreamRuntimeMetadata streamMetadata, int nodeId) {
         NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
         if (nodeMetadata == null) {
@@ -582,7 +573,6 @@ public class StreamControlManager {
         return entry != null
             && Math.max(streamMetadata.startOffset(), entry.startOffset()) < entry.endOffset();
     }
-    // AutoMQ inject end
 
     public ControllerResult<TrimStreamResponse> trimStream(int nodeId, long nodeEpoch, TrimStreamRequest request) {
         long epoch = request.streamEpoch();
@@ -638,9 +628,14 @@ public class StreamControlManager {
             .setStartOffset(newStartOffset)
             .setStreamState(streamMetadata.currentState().toByte()), featureControlManager.autoMQVersion().streamRecordVersion()));
         // remove range or update range's start offset
-        for (Map.Entry<Integer, RangeMetadata> entry : streamMetadata.ranges().entrySet()) {
-            Integer rangeIndex = entry.getKey();
-            RangeMetadata range = entry.getValue();
+        List<RangeMetadata> ranges = streamMetadata.ranges().values().stream()
+            .sorted()
+            .toList();
+        for (RangeMetadata range : ranges) {
+            int rangeIndex = range.rangeIndex();
+            if (newStartOffset <= range.startOffset()) {
+                break;
+            }
             if (rangeIndex == streamMetadata.currentRangeIndex()) {
                 long newEndOffset = Math.max(newStartOffset, streamMetadata.endOffset());
                 records.add(new ApiMessageAndVersion(new RangeRecord()
@@ -650,10 +645,7 @@ public class StreamControlManager {
                     .setEpoch(range.epoch())
                     .setStartOffset(newStartOffset)
                     .setEndOffset(newEndOffset), (short) 0));
-                continue;
-            }
-            if (newStartOffset <= range.startOffset()) {
-                continue;
+                break;
             }
             if (newStartOffset >= range.endOffset()) {
                 // remove range
@@ -670,13 +662,7 @@ public class StreamControlManager {
                 .setEndOffset(range.endOffset())
                 .setEpoch(range.epoch())
                 .setRangeIndex(rangeIndex), (short) 0));
-        }
-        if (resp.errorCode() != Errors.NONE.code()) {
-            return ControllerResult.of(Collections.emptyList(), resp);
-        }
-        // the data in stream set object will be removed by compaction
-        if (resp.errorCode() != Errors.NONE.code()) {
-            return ControllerResult.of(Collections.emptyList(), resp);
+            break;
         }
         return ControllerResult.atomicOf(records, resp);
     }
@@ -769,7 +755,6 @@ public class StreamControlManager {
         List<StreamObject> streamObjects = data.streamObjects();
         long committedTs = System.currentTimeMillis();
 
-        // AutoMQ inject start
         StreamCommitUpdates commitUpdates = StreamCommitUpdates.EMPTY;
         if (isRedundantObjectCommit(objectId, streamObjects)) {
             log.warn("[CommitStreamSetObject] object already committed. streamSetObjectId={}, nodeId={}, "
@@ -786,7 +771,6 @@ public class StreamControlManager {
                 return ControllerResult.of(Collections.emptyList(), resp);
             }
         }
-        // AutoMQ inject end
 
         // commit object
         ControllerResult<Errors> commitResult = this.s3ObjectControlManager.commitObject(objectId, objectSize, committedTs, data.attributes());
@@ -845,7 +829,6 @@ public class StreamControlManager {
                 return ret;
             }
         }
-        // AutoMQ inject start
         if (compactedObjectIds.isEmpty() && version.isHugeClusterSupported()
             && !commitUpdates.streamEndOffsets().isEmpty()) {
             // Generate S3StreamEndOffsetsRecord only for current-owner advances.
@@ -858,16 +841,13 @@ public class StreamControlManager {
             records.add(new ApiMessageAndVersion(record, (short) 0));
         }
         commitUpdates = mergeInactiveEntryCleanup(commitUpdates, nodeId);
-        // AutoMQ inject end
         // generate compacted objects' remove record
         if (!compactedObjectIds.isEmpty()) {
             compactedObjectIds.forEach(id -> records.add(new ApiMessageAndVersion(new RemoveStreamSetObjectRecord()
                 .setNodeId(nodeId)
                 .setObjectId(id), (short) 0)));
         }
-        // AutoMQ inject start
         records.addAll(NodeWALUncommittedOffsetsRecords.create(nodeId, commitUpdates.nodeEntries().values()));
-        // AutoMQ inject end
         logCommitStreamSetObject(data);
         return ControllerResult.atomicOf(records, resp);
     }
@@ -917,7 +897,6 @@ public class StreamControlManager {
         return null;
     }
 
-    // AutoMQ inject start
     private boolean isRedundantObjectCommit(long objectId, List<StreamObject> streamObjects) {
         S3Object streamSetObject = objectId == NOOP_OBJECT_ID ? null : s3ObjectControlManager.getObject(objectId);
         if (streamSetObject != null && streamSetObject.getS3ObjectState() == S3ObjectState.COMMITTED) {
@@ -1047,7 +1026,6 @@ public class StreamControlManager {
             return new StreamCommitUpdates(error, Collections.emptyMap(), Collections.emptyMap());
         }
     }
-    // AutoMQ inject end
 
     /**
      * Commit stream object.
@@ -1348,15 +1326,12 @@ public class StreamControlManager {
             RangeMetadata rangeMetadata = streamMetadata.ranges().get(streamMetadata.currentRangeIndex());
             return new StreamMetadata()
                 .setStreamId(e.getKey())
-                // AutoMQ inject start
                 .setEpoch(rangeMetadata.epoch())
-                // AutoMQ inject end
                 .setStartOffset(streamMetadata.startOffset())
                 // Fix https://github.com/AutoMQ/automq/issues/1222#issuecomment-2132812938
                 .setEndOffset(Math.max(streamMetadata.endOffset(), streamMetadata.startOffset()));
         }).collect(Collectors.toList());
 
-        // AutoMQ inject start
         if (featureControlManager.autoMQVersion().isFastPartitionReassignmentSupported()) {
             Errors historicalResult = appendHistoricalOpeningStreams(nodeId, streamStatusList);
             if (historicalResult != Errors.NONE) {
@@ -1364,7 +1339,6 @@ public class StreamControlManager {
                 return ControllerResult.of(Collections.emptyList(), resp);
             }
         }
-        // AutoMQ inject end
         // TODO: replace scan with the #getOpeningStreams(nodeId)
         doubleCheckOpeningStreams(streamStatusList, nodeId);
         resp.setStreamMetadataList(streamStatusList);
@@ -1393,7 +1367,6 @@ public class StreamControlManager {
                 streams.add(streamRuntimeMetadata);
             }
         }
-        // AutoMQ inject start
         Set<Long> openingStreamIds = streams.stream()
             .map(StreamRuntimeMetadata::streamId)
             .collect(Collectors.toSet());
@@ -1402,16 +1375,13 @@ public class StreamControlManager {
                 streams.add(historicalStream);
             }
         }
-        // AutoMQ inject end
         return streams;
     }
 
     public boolean hasOpeningStreams(int nodeId) {
         DeltaList<Long> streamIdList = node2streams.get(nodeId);
         if (streamIdList == null) {
-            // AutoMQ inject start
             return !getActiveHistoricalStreams(nodeId).isEmpty();
-            // AutoMQ inject end
         }
         AtomicBoolean hasOpeningStreams = new AtomicBoolean(false);
         streamIdList.reverseForEachWithBreak(new Function<Long, Boolean>() {
@@ -1431,12 +1401,9 @@ public class StreamControlManager {
         if (hasOpeningStreams.get()) {
             return true;
         }
-        // AutoMQ inject start
         return !getActiveHistoricalStreams(nodeId).isEmpty();
-        // AutoMQ inject end
     }
 
-    // AutoMQ inject start
     private List<StreamRuntimeMetadata> getActiveHistoricalStreams(int nodeId) {
         NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
         if (nodeMetadata == null) {
@@ -1497,7 +1464,6 @@ public class StreamControlManager {
         }
         return Errors.NONE;
     }
-    // AutoMQ inject end
 
     /**
      * Check whether this node is the owner of this stream.

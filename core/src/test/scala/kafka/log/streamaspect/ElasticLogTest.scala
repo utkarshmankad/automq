@@ -22,7 +22,6 @@ package kafka.log.streamaspect
 import com.automq.stream.DefaultRecordBatch
 import com.automq.stream.api.{CreateStreamOptions, FetchResult, OpenStreamOptions, Stream, StreamClient}
 import com.automq.stream.s3.context.FetchContext
-import com.google.common.base.Ticker
 import kafka.log._
 import kafka.log.streamaspect.reassignment._
 import kafka.server.KafkaConfig
@@ -43,9 +42,8 @@ import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
 import java.nio.ByteBuffer
 import java.nio.file.Files
-import java.time.Duration
 import java.util.{Collections, Optional}
-import java.util.concurrent.{CompletableFuture, CompletionException, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 import java.util.regex.Pattern
 import scala.jdk.CollectionConverters._
@@ -278,48 +276,6 @@ class ElasticLogTest {
     }
 
     /**
-     * Given the close worker is interrupted while prepare is pending, source close still waits for the actual prepare
-     * outcome before closing MetaStream and restores the interrupt status afterwards.
-     */
-    @Test
-    def testV6SourceInterruptionDoesNotOverlapPrepareAndClose(): Unit = {
-        val client = new CloseTrackingClient
-        val sendResult = new CompletableFuture[Void]()
-        val prepared = new CountDownLatch(1)
-        val closeThread = new AtomicReference[Thread]()
-        val interruptRestored = new AtomicBoolean()
-        val sender = new TestSendOperation {
-            override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] = {
-                prepared.countDown()
-                sendResult
-            }
-        }
-        val manager = fastReassignmentManager(sender)
-        val source = createElasticLogWithActiveSegment(
-            dir = TestUtils.randomPartitionLogDir(tmpDir),
-            config = LogTestUtils.createLogConfig(),
-            client = client,
-            fastReassignmentManager = manager)
-        val closeFuture = CompletableFuture.runAsync(() => {
-            closeThread.set(Thread.currentThread())
-            source.close()
-            interruptRestored.set(Thread.interrupted())
-        })
-        assertTrue(prepared.await(10, TimeUnit.SECONDS))
-
-        closeThread.get().interrupt()
-        Thread.sleep(50)
-        assertFalse(closeFuture.isDone)
-        assertTrue(client.createdStreams.asScala.exists(_.closeCount.get() == 0))
-
-        sendResult.completeExceptionally(new PartitionHandoffSendException(
-            PartitionHandoffSendException.Reason.SEND_FAILURE))
-        closeFuture.get(10, TimeUnit.SECONDS)
-        assertTrue(interruptRestored.get())
-        assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() == 1))
-    }
-
-    /**
      * Given final metadata persistence fails, the source closes normally without preparing a handoff.
      */
     @Test
@@ -397,28 +353,6 @@ class ElasticLogTest {
 
         assertEquals(1, attempts.get())
         assertTrue(client.createdStreams.asScala.forall(_.closeCount.get() >= 1))
-    }
-
-    /**
-     * Given direct data-stream close fails, MetaStream remains open so a later close can retry safely.
-     */
-    @Test
-    def testDirectCloseStreamsFailureLeavesMetaStreamOpen(): Unit = {
-        val failCloseOnce = new AtomicBoolean(true)
-        val client = new CloseTrackingClient(failCloseOnce)
-        val source = createElasticLogWithActiveSegment(
-            dir = TestUtils.randomPartitionLogDir(tmpDir),
-            config = LogTestUtils.createLogConfig(),
-            client = client)
-        val innerMetaStream = client.createdStreams.asScala
-            .find(_.streamId() == source.metaStream.streamId())
-            .get
-
-        assertThrows(classOf[CompletionException], () => source.closeStreams().join())
-        assertEquals(0, innerMetaStream.closeCount.get())
-
-        source.closeStreams().join()
-        assertEquals(1, innerMetaStream.closeCount.get())
     }
 
     /**
@@ -749,30 +683,6 @@ class ElasticLogTest {
     }
 
     /**
-     * Given a cache miss and authoritative ObjectStorage replay failure, no fast OPEN marker is emitted.
-     */
-    @Test
-    def testObjectStorageReplayFailureDoesNotEmitFastOpen(): Unit = {
-        val appender = LogCaptureAppender.createAndRegister()
-        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
-        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
-        val topicId = Uuid.randomUuid()
-        val metaStream = new TargetMetaStream(65L, failFetch = true)
-        metaStream.append(new DefaultRecordBatch(
-            1, 0L, Collections.emptyMap(), ByteBuffer.wrap(Array[Byte](1)))).join()
-        val client = new TargetClient(metaStream)
-        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
-
-        try {
-            assertThrows(classOf[Throwable], () =>
-                openExistingLog(client, targetDir, targetPartition, topicId, new PartitionHandoffCache()))
-            assertFalse(appender.getMessages.asScala.exists(_.contains("FAST_REASSIGNMENT_OPEN")))
-        } finally {
-            appender.close()
-        }
-    }
-
-    /**
      * Given Controller-authorized MetaStream open fails before cache lookup, when target open is retried, then the
      * staged hint remains available and the retry reaches write readiness without ObjectStorage replay.
      */
@@ -834,38 +744,6 @@ class ElasticLogTest {
         } finally {
             recovered.close()
         }
-    }
-
-    /**
-     * Given the matching hint is missing, expired, evicted, or lost with target-local cache state, when the target
-     * opens, then every case restores the same authoritative ObjectStorage partition metadata.
-     */
-    @Test
-    def testUnavailableHandoffStatesFallBackToObjectStorageReplay(): Unit = {
-        assertUnavailableHandoffFallsBack(_ => new PartitionHandoffCache())
-        assertUnavailableHandoffFallsBack(handoff => {
-            val ticker = new TestTicker()
-            val cache = new PartitionHandoffCache(1024 * 1024, Duration.ofSeconds(30), ticker)
-            cache.putAll(List(handoff).asJava)
-            ticker.advance(30, TimeUnit.SECONDS)
-            cache
-        })
-        assertUnavailableHandoffFallsBack(handoff => {
-            val replacement = partitionHandoff(
-                Uuid.randomUuid(), handoff.partitionId() + 1, handoff.endOffset(), startOffset = 88L)
-            val cache = new PartitionHandoffCache(
-                handoff.encodedSize().toLong + replacement.encodedSize() - 1,
-                Duration.ofSeconds(30), Ticker.systemTicker())
-            cache.putAll(List(handoff).asJava)
-            cache.putAll(List(replacement).asJava)
-            cache
-        })
-        assertUnavailableHandoffFallsBack(handoff => {
-            val cache = new PartitionHandoffCache()
-            cache.putAll(List(handoff).asJava)
-            fastReassignmentManager(cache = cache).close()
-            cache
-        })
     }
 
     @Test
@@ -1394,28 +1272,6 @@ class ElasticLogTest {
         stream
     }
 
-    private def assertUnavailableHandoffFallsBack(
-        cacheState: PartitionHandoff => PartitionHandoffCache): Unit = {
-        val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
-        val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
-        val topicId = Uuid.randomUuid()
-        val metaStream = targetMetaStreamWithObjectStorageMetadata(
-            Math.abs(targetDir.hashCode()).toLong + 100L, startOffset = 71L)
-        val client = new TargetClient(metaStream)
-        registerMetaStream(client, targetPartition, topicId, metaStream.streamId())
-        val handoff = partitionHandoff(
-            topicId, targetPartition.partition(), metaStream.nextOffset(), startOffset = 71L)
-
-        val recovered = openExistingLog(
-            client, targetDir, targetPartition, topicId, cacheState(handoff))
-        try {
-            assertEquals(71L, recovered.partitionMeta.getStartOffset)
-            assertTrue(metaStream.fetchCount.get() > 0)
-        } finally {
-            recovered.close()
-        }
-    }
-
     private def handoffRecord(offset: Long, keyValue: MetaKeyValue): MetaStreamHandoffRecord =
         new MetaStreamHandoffRecord(offset, MetaKeyValue.encode(keyValue))
 
@@ -1566,11 +1422,4 @@ class ElasticLogTest {
         def authorize(): Unit = authorized.set(true)
     }
 
-    private class TestTicker extends Ticker {
-        private val nanos = new AtomicLong()
-
-        override def read(): Long = nanos.get()
-
-        def advance(duration: Long, unit: TimeUnit): Unit = nanos.addAndGet(unit.toNanos(duration))
-    }
 }

@@ -1228,6 +1228,26 @@ public class StreamControlManagerTest {
             manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
     }
 
+    @Test
+    public void testTrimDoesNotExpandLaterOwnershipRange() {
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+
+        ControllerResult<TrimStreamResponse> result = manager.trimStream(BROKER1, BROKER_EPOCH0,
+            new TrimStreamRequest().setStreamId(STREAM0).setStreamEpoch(EPOCH1).setNewStartOffset(40L));
+        replay(manager, result.records());
+
+        assertEquals(Errors.NONE.code(), result.response().errorCode());
+        assertEquals(new RangeMetadata(STREAM0, EPOCH0, 0, 40L, 100L, BROKER0),
+            manager.streamsMetadata().get(STREAM0).ranges().get(0));
+        assertEquals(new RangeMetadata(STREAM0, EPOCH1, 1, 100L, 100L, BROKER1),
+            manager.streamsMetadata().get(STREAM0).ranges().get(1));
+    }
+
     /**
      * Given duplicate or invalid live ranges, verify the complete batch is rejected without
      * emitting any metadata records.

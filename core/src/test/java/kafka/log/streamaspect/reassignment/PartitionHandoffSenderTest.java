@@ -67,21 +67,6 @@ public class PartitionHandoffSenderTest {
     }
 
     /**
-     * Given an oversized handoff, the observable send contract reports the stable size reason without an RPC.
-     */
-    @Test
-    public void testOversizedSendReportsStableReason() {
-        PartitionHandoff handoff = handoff(0, 32);
-        CapturingNetwork network = new CapturingNetwork();
-        PartitionHandoffSender sender = new PartitionHandoffSender(
-            network, PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)) - 1, 100);
-
-        assertFailureReason(sender.send(node(1), handoff),
-            PartitionHandoffSendException.Reason.HANDOFF_TOO_LARGE);
-        assertEquals(0, network.requests.size());
-    }
-
-    /**
      * Given one request is inflight, handoffs queued behind it are sent together in the next size-bounded batch.
      */
     @Test

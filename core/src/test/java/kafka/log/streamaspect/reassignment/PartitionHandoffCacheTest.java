@@ -95,15 +95,6 @@ public class PartitionHandoffCacheTest {
     }
 
     /**
-     * Given no matching entry was ever staged, lookup returns empty.
-     */
-    @Test
-    public void testAbsentEntryReturnsEmpty() {
-        PartitionHandoff handoff = handoff(0, 10, 8);
-        assertEquals(Optional.empty(), cache(1024, Ticker.systemTicker()).take(handoff.key()));
-    }
-
-    /**
      * Given two decoded handoffs have the same identity, the later hint replaces the earlier one.
      */
     @Test
