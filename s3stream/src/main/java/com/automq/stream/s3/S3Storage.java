@@ -98,6 +98,7 @@ import io.opentelemetry.instrumentation.annotations.SpanAttribute;
 import io.opentelemetry.instrumentation.annotations.WithSpan;
 
 import static com.automq.stream.s3.ByteBufAlloc.ENCODE_RECORD;
+import static com.automq.stream.utils.FutureUtil.suppress;
 
 /** Owns the broker-local WAL, upload pipeline, and read caches for shared stream storage. */
 public class S3Storage implements Storage {
@@ -345,9 +346,8 @@ public class S3Storage implements Storage {
     /**
      * Rejects new appends and drains accepted WAL work without a storage-local timeout.
      *
-     * <p>Shutdown establishes the append admission boundary, drains every append accepted before that boundary through
-     * object commit and WAL trim, and only then closes the WAL and executors. If the drain fails, teardown stops before
-     * closing the WAL so a later broker recovery can replay the preserved input.
+     * <p>Shutdown establishes the append admission boundary and drains every append accepted before that boundary
+     * through object commit. WAL trim is best-effort because an untrimmed committed record is safe to replay.
      */
     @Override
     public void shutdown() {
@@ -360,29 +360,21 @@ public class S3Storage implements Storage {
         CompletableFuture.allOf(inflightAppends.toArray(new CompletableFuture[0])).join();
         drainBackoffTask.cancel(false);
         forceUpload().join();
-        delayTrim.close();
+        suppress(() -> delayTrim.close(), LOGGER);
         deltaWAL.shutdownGracefully();
 
         uploadWALExecutor.shutdown();
-        awaitTermination(uploadWALExecutor);
-        backgroundExecutor.shutdownNow();
-        awaitTermination(backgroundExecutor);
-        for (EventLoop executor : callbackExecutors) {
-            executor.shutdownGracefully().join();
-        }
-    }
-
-    private static void awaitTermination(ExecutorService executor) {
-        boolean interrupted = false;
-        while (!executor.isTerminated()) {
-            try {
-                executor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS);
-            } catch (InterruptedException ex) {
-                interrupted = true;
+        backgroundExecutor.shutdown();
+        try {
+            if (!backgroundExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+                LOGGER.warn("await backgroundExecutor timeout 10s");
             }
+        } catch (InterruptedException e) {
+            backgroundExecutor.shutdownNow();
+            LOGGER.warn("await backgroundExecutor close fail", e);
         }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
+        for (EventLoop executor : callbackExecutors) {
+            executor.shutdownGracefully();
         }
     }
 

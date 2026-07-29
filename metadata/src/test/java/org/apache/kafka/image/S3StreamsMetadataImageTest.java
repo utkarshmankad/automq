@@ -22,7 +22,6 @@ import org.apache.kafka.common.metadata.AssignedStreamIdRecord;
 import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
 import org.apache.kafka.common.metadata.NodeWALUncommittedOffsetsRecord;
 import org.apache.kafka.common.metadata.RangeRecord;
-import org.apache.kafka.common.metadata.RemoveNodeWALMetadataRecord;
 import org.apache.kafka.common.metadata.RemoveS3StreamRecord;
 import org.apache.kafka.common.metadata.S3StreamEndOffsetsRecord;
 import org.apache.kafka.common.metadata.S3StreamRecord;
@@ -227,27 +226,6 @@ public class S3StreamsMetadataImageTest {
         delta = new S3StreamsMetadataDelta(image);
         delta.replay(uncommittedRecord(BROKER0, STREAM0, 20L, 20L));
         assertTrue(delta.apply().nodeWALUncommittedOffsets(BROKER0).isEmpty());
-    }
-
-    /**
-     * Given node-scoped responsibility entries, verify deleting one node removes only its entries.
-     */
-    @Test
-    public void testNodeWALUncommittedOffsetsAreRemovedWithNode() {
-        S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
-        delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER0));
-        delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER1));
-        delta.replay(uncommittedRecord(BROKER0, STREAM0, 10L, 20L));
-        delta.replay(uncommittedRecord(BROKER1, STREAM1, 30L, 40L));
-        S3StreamsMetadataImage image = delta.apply();
-
-        delta = new S3StreamsMetadataDelta(image);
-        delta.replay(new RemoveNodeWALMetadataRecord().setNodeId(BROKER0));
-        image = delta.apply();
-
-        assertTrue(image.nodeWALUncommittedOffsets(BROKER0).isEmpty());
-        assertEquals(new NodeWALUncommittedOffset(STREAM1, 30L, 40L),
-            image.getNodeWALUncommittedOffset(BROKER1, STREAM1));
     }
 
     /**

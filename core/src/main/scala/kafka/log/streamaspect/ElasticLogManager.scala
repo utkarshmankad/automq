@@ -39,12 +39,7 @@ import java.io.File
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap}
 import scala.jdk.CollectionConverters.ConcurrentMapHasAsScala
 
-/**
- * Owns the elastic log client for one broker lifecycle.
- */
-class ElasticLogManager(val client: Client,
-  val openStreamChecker: OpenStreamChecker)
-  extends Logging {
+class ElasticLogManager(val client: Client, val openStreamChecker: OpenStreamChecker) extends Logging {
   this.logIdent = s"[ElasticLogManager] "
   private val elasticLogs = new ConcurrentHashMap[TopicPartition, ElasticUnifiedLog]()
 

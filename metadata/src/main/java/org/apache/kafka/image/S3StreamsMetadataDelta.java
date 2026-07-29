@@ -287,16 +287,6 @@ public final class S3StreamsMetadataDelta {
                     newUncommittedOffsets.remove(key);
                 }
             });
-            if (!deletedNodes.isEmpty()) {
-                List<NodeWALUncommittedOffsetKey> deletedNodeOffsets = new ArrayList<>();
-                newUncommittedOffsets.keySet().forEach(key -> {
-                    if (deletedNodes.contains(key.nodeId())) {
-                        deletedNodeOffsets.add(key);
-                    }
-                });
-                deletedNodeOffsets.forEach(newUncommittedOffsets::remove);
-            }
-
             Map<TopicIdPartition, Set<Long>> newPartition2streams = new HashMap<>();
             Function<TopicIdPartition, Set<Long>> getPartitionStreams = k -> {
                 Set<Long> s = partition2streams.get(k);

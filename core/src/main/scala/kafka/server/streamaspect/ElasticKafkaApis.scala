@@ -929,9 +929,8 @@ class ElasticKafkaApis(
       })
   }
 
-  // AutoMQ inject start
   /**
-   * Stages a decoded prepare handoff request as optional target-side performance hints.
+   * Receives decoded partition handoffs as optional target-side recovery hints.
    */
   def handlePreparePartitionHandoffRequest(request: RequestChannel.Request): Unit = {
     val prepareRequest = request.body[AutomqPreparePartitionHandoffRequest]
@@ -943,8 +942,6 @@ class ElasticKafkaApis(
     requestHelper.sendMaybeThrottle(request, new AutomqPreparePartitionHandoffResponse(
       new AutomqPreparePartitionHandoffResponseData().setErrorCode(Errors.NONE.code)))
   }
-
-  // AutoMQ inject end
 
   def setTrafficInterceptor(trafficInterceptor: TrafficInterceptor): Unit = {
     this.trafficInterceptor = trafficInterceptor

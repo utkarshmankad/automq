@@ -79,7 +79,7 @@ public final class PartitionHandoffCache {
      *
      * @param handoffs received handoffs
      */
-    public synchronized void putAll(Collection<PartitionHandoff> handoffs) {
+    public void putAll(Collection<PartitionHandoff> handoffs) {
         for (PartitionHandoff handoff : handoffs) {
             cache.put(handoff.key(), handoff);
         }
@@ -91,18 +91,14 @@ public final class PartitionHandoffCache {
      * @param key exact topic, partition, and handoff-end identity
      * @return the consumed handoff or empty on miss, expiry, or eviction
      */
-    public synchronized Optional<PartitionHandoff> take(PartitionHandoff.Key key) {
-        PartitionHandoff handoff = cache.getIfPresent(key);
-        if (handoff != null) {
-            cache.invalidate(key);
-        }
-        return Optional.ofNullable(handoff);
+    public Optional<PartitionHandoff> take(PartitionHandoff.Key key) {
+        return Optional.ofNullable(cache.asMap().remove(key));
     }
 
     /**
      * Discards all process-local hints when the owning broker lifecycle stops.
      */
-    public synchronized void clear() {
+    public void clear() {
         cache.invalidateAll();
     }
 

@@ -53,6 +53,7 @@ import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -293,11 +294,11 @@ public class S3StorageTest {
     }
 
     /**
-     * Given a committed upload still has a delayed WAL trim, when storage shuts down, then shutdown flushes the trim
-     * and keeps the WAL open until that trim completes.
+     * Given a committed upload still has a delayed WAL trim, when that trim fails during shutdown, then shutdown
+     * suppresses the failure because replaying the untrimmed committed record is safe.
      */
     @Test
-    public void testShutdownFlushesPendingTrimBeforeClosingWal() throws Exception {
+    public void testShutdownSuppressesPendingTrimFailure() throws Exception {
         config.snapshotReadEnable(true);
         S3Storage snapshotStorage = new S3Storage(config, wal,
             streamManager, objectManager, blockCache, objectStorage, mock(StorageFailureHandler.class));
@@ -315,7 +316,7 @@ public class S3StorageTest {
         assertFalse(shutdownFuture.isDone());
         verify(wal, never()).shutdownGracefully();
 
-        trimFuture.complete(null);
+        trimFuture.completeExceptionally(new IOException("trim failed"));
         shutdownFuture.get(1, TimeUnit.SECONDS);
         verify(wal).shutdownGracefully();
     }

@@ -406,7 +406,7 @@ class ElasticLogTest {
         val targetMetaStream = new TargetMetaStream(source.metaStream.streamId(), failFetch = true)
         val targetClient = new TargetClient(targetMetaStream,
             controllerEndOffset = Some(handoff.metaStreamHandoff().endOffset()),
-            remainingEndOffset = Some(sourceTail))
+            dataStreamEndOffset = Some(sourceTail))
         registerMetaStream(targetClient, partition, topicId, targetMetaStream.streamId())
 
         val target = openExistingLog(targetClient, targetDir, partition, topicId, cache)
@@ -709,17 +709,17 @@ class ElasticLogTest {
     }
 
     /**
-     * Given a handoff was consumed but opening a remaining stream fails, when target open is retried, then the
+     * Given a handoff was consumed but opening a data stream fails, when target open is retried, then the
      * consumed entry is not reused and authoritative ObjectStorage replay restores the partition.
      */
     @Test
-    def testRemainingStreamOpenFailureRetriesThroughObjectStorageFallback(): Unit = {
+    def testDataStreamOpenFailureRetriesThroughObjectStorageFallback(): Unit = {
         val targetDir = TestUtils.randomPartitionLogDir(tmpDir)
         val targetPartition = LocalLog.parseTopicPartitionName(targetDir)
         val topicId = Uuid.randomUuid()
         val metaStream = targetMetaStreamWithObjectStorageMetadata(63L, startOffset = 59L)
-        val failRemainingCreateOnce = new AtomicBoolean(true)
-        val firstClient = new TargetClient(metaStream, failRemainingCreateOnce = failRemainingCreateOnce)
+        val failDataStreamCreateOnce = new AtomicBoolean(true)
+        val firstClient = new TargetClient(metaStream, failDataStreamCreateOnce = failDataStreamCreateOnce)
         registerMetaStream(firstClient, targetPartition, topicId, metaStream.streamId())
         val handoff = partitionHandoff(
             topicId, targetPartition.partition(), metaStream.nextOffset(), startOffset = 59L)
@@ -1364,17 +1364,17 @@ class ElasticLogTest {
     private class TargetClient(metaStream: TargetMetaStream,
         controllerEndOffset: Option[Long] = None,
         failMetaOpenOnce: AtomicBoolean = new AtomicBoolean(false),
-        failRemainingCreateOnce: AtomicBoolean = new AtomicBoolean(false),
-        remainingEndOffset: Option[Long] = None) extends MemoryClient {
+        failDataStreamCreateOnce: AtomicBoolean = new AtomicBoolean(false),
+        dataStreamEndOffset: Option[Long] = None) extends MemoryClient {
         val metaOpenCount = new AtomicInteger()
         private val streamId = new AtomicLong(1000L)
         private val targetStreamClient = new StreamClient {
             override def createAndOpenStream(options: CreateStreamOptions): CompletableFuture[Stream] = {
-                if (failRemainingCreateOnce.compareAndSet(true, false)) {
-                    CompletableFuture.failedFuture(new IOException("remaining stream open failed"))
+                if (failDataStreamCreateOnce.compareAndSet(true, false)) {
+                    CompletableFuture.failedFuture(new IOException("data stream open failed"))
                 } else {
                     val stream = new MemoryClient.StreamImpl(streamId.incrementAndGet())
-                    remainingEndOffset.foreach(stream.confirmOffset)
+                    dataStreamEndOffset.foreach(stream.confirmOffset)
                     CompletableFuture.completedFuture(stream)
                 }
             }
@@ -1390,7 +1390,7 @@ class ElasticLogTest {
                     }
                 } else {
                     val stream = new MemoryClient.StreamImpl(id)
-                    remainingEndOffset.foreach(stream.confirmOffset)
+                    dataStreamEndOffset.foreach(stream.confirmOffset)
                     CompletableFuture.completedFuture(stream)
                 }
             }
