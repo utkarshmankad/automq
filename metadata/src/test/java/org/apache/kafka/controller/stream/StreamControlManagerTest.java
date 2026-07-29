@@ -1161,6 +1161,37 @@ public class StreamControlManagerTest {
     }
 
     /**
+     * Given trim establishes the fast-close logical end, verify an object formed before trim can
+     * still commit across the visible start while the old owner retains historical responsibility.
+     */
+    @Test
+    public void testHistoricalCommitCrossesTrimAtInitialWALProgress() {
+        mockSuccessfulObjectCommits();
+        registerAlwaysSuccessEpoch(BROKER0);
+        registerAlwaysSuccessEpoch(BROKER1);
+        createAndOpenStream(BROKER0, EPOCH0);
+
+        replay(manager, manager.trimStream(BROKER0, BROKER_EPOCH0, new TrimStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setNewStartOffset(40L)).records());
+        replay(manager, manager.closeStream(BROKER0, BROKER_EPOCH0, new CloseStreamRequest()
+            .setStreamId(STREAM0).setStreamEpoch(EPOCH0).setEndOffset(100L)).records());
+        openStream(BROKER1, EPOCH1, STREAM0);
+
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 40L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+        ControllerResult<CommitStreamSetObjectResponseData> trimCross = commitRange(
+            BROKER0, BROKER_EPOCH0, 14L, 0L, 60L);
+        assertEquals(Errors.NONE.code(), trimCross.response().errorCode());
+        replay(manager, trimCross.records());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 60L, 100L),
+            manager.nodesMetadata().get(BROKER0).uncommittedOffsets().get(STREAM0));
+
+        ControllerResult<CommitStreamSetObjectResponseData> repeatedOverlap = commitRange(
+            BROKER0, BROKER_EPOCH0, 15L, 0L, 80L);
+        assertEquals(Errors.OFFSET_NOT_MATCHED.code(), repeatedOverlap.response().errorCode());
+    }
+
+    /**
      * Given trim over a historical range, verify late commits remain fenced, fully trimmed data
      * preserves metadata without logical advances, and the first trim-cross advances the entry.
      */

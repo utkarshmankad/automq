@@ -900,25 +900,17 @@ public class StreamControlManager {
                     break;
                 }
 
-                if (uncommittedOffsetRange.startOffset() >= streamStartOffset) {
-                    // Trim has not skipped outstanding WAL data. Continue from WAL progress.
-                    if (range.startOffset() != uncommittedOffsetRange.startOffset()) {
-                        continuityCheckResult = Errors.OFFSET_NOT_MATCHED;
-                        break;
-                    }
+                // Continue from the effective historical WAL progress.
+                long expectedStartOffset = Math.max(
+                    streamStartOffset, uncommittedOffsetRange.startOffset());
+                if (range.startOffset() == expectedStartOffset) {
                     continue;
                 }
 
-                // Trim has advanced beyond WAL progress. Recovery through getOpeningStreams starts
-                // at the new visible offset.
-                if (range.startOffset() == streamStartOffset) {
-                    continue;
-                }
-
-                // An object formed before the concurrent trim may contain record batches on both
-                // sides of the trim boundary. Its end is above streamStartOffset because fully
-                // trimmed objects were handled earlier.
-                if (range.startOffset() < streamStartOffset) {
+                // An object formed before trim may span the new visible start. Accept this only
+                // before historical WAL progress moves past that start.
+                if (uncommittedOffsetRange.startOffset() <= streamStartOffset
+                    && range.startOffset() < streamStartOffset) {
                     continue;
                 }
 
