@@ -67,8 +67,6 @@ import org.apache.kafka.image.DeltaList;
 import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
 import org.apache.kafka.metadata.stream.NodeWALUncommittedOffsetsRecords;
 import org.apache.kafka.metadata.stream.RangeMetadata;
-import org.apache.kafka.metadata.stream.S3Object;
-import org.apache.kafka.metadata.stream.S3ObjectState;
 import org.apache.kafka.metadata.stream.S3StreamEndOffsetsCodec;
 import org.apache.kafka.metadata.stream.S3StreamObject;
 import org.apache.kafka.metadata.stream.S3StreamSetObject;
@@ -99,7 +97,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -565,13 +562,7 @@ public class StreamControlManager {
     }
 
     private boolean hasActiveWALResponsibility(StreamRuntimeMetadata streamMetadata, int nodeId) {
-        NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
-        if (nodeMetadata == null) {
-            return false;
-        }
-        NodeWALUncommittedOffset entry = nodeMetadata.uncommittedOffsets().get(streamMetadata.streamId());
-        return entry != null
-            && Math.max(streamMetadata.startOffset(), entry.startOffset()) < entry.endOffset();
+        return historicalWALResponsibility(streamMetadata, nodeId) != null;
     }
 
     public ControllerResult<TrimStreamResponse> trimStream(int nodeId, long nodeEpoch, TrimStreamRequest request) {
@@ -755,23 +746,6 @@ public class StreamControlManager {
         List<StreamObject> streamObjects = data.streamObjects();
         long committedTs = System.currentTimeMillis();
 
-        StreamCommitUpdates commitUpdates = StreamCommitUpdates.EMPTY;
-        if (isRedundantObjectCommit(objectId, streamObjects)) {
-            log.warn("[CommitStreamSetObject] object already committed. streamSetObjectId={}, nodeId={}, "
-                + "nodeEpoch={}", objectId, nodeId, nodeEpoch);
-            return ControllerResult.of(Collections.emptyList(), resp);
-        }
-        if (compactedObjectIds.isEmpty()) {
-            commitUpdates = classifyStreamCommit(streamRanges, streamObjects, nodeId);
-            if (commitUpdates.error() != Errors.NONE) {
-                resp.setErrorCode(commitUpdates.error().code());
-                log.warn("[CommitStreamSetObject] range classification failed. streamSetObjectId={}, "
-                        + "nodeId={}, nodeEpoch={}, error={}",
-                    objectId, nodeId, nodeEpoch, commitUpdates.error());
-                return ControllerResult.of(Collections.emptyList(), resp);
-            }
-        }
-
         // commit object
         ControllerResult<Errors> commitResult = this.s3ObjectControlManager.commitObject(objectId, objectSize, committedTs, data.attributes());
         if (commitResult.response() == Errors.OBJECT_NOT_EXIST) {
@@ -821,6 +795,17 @@ public class StreamControlManager {
                 records.add(s3StreamSetObject.toRecord(version));
             }
         }
+        if (compactedObjectIds.isEmpty() && version.isHugeClusterSupported()) {
+            List<StreamEndOffset> endOffsets = streamOffsetRanges(streamRanges, streamObjects).stream()
+                .filter(range -> isCurrentOwnerCommit(range.streamId(), nodeId))
+                .map(range -> new StreamEndOffset(range.streamId(), range.endOffset()))
+                .collect(Collectors.toList());
+            if (!endOffsets.isEmpty()) {
+                S3StreamEndOffsetsRecord record = new S3StreamEndOffsetsRecord()
+                    .setEndOffsets(S3StreamEndOffsetsCodec.encode(endOffsets));
+                records.add(new ApiMessageAndVersion(record, (short) 0));
+            }
+        }
         // commit stream objects
         if (!streamObjects.isEmpty()) {
             // commit objects
@@ -829,25 +814,19 @@ public class StreamControlManager {
                 return ret;
             }
         }
-        if (compactedObjectIds.isEmpty() && version.isHugeClusterSupported()
-            && !commitUpdates.streamEndOffsets().isEmpty()) {
-            // Generate S3StreamEndOffsetsRecord only for current-owner advances.
-            S3StreamEndOffsetsRecord record = new S3StreamEndOffsetsRecord().setEndOffsets(
-                S3StreamEndOffsetsCodec.encode(
-                    commitUpdates.streamEndOffsets().entrySet().stream()
-                        .map(entry -> new StreamEndOffset(entry.getKey(), entry.getValue()))
-                        .collect(Collectors.toList()))
-            );
-            records.add(new ApiMessageAndVersion(record, (short) 0));
-        }
-        commitUpdates = mergeInactiveEntryCleanup(commitUpdates, nodeId);
         // generate compacted objects' remove record
         if (!compactedObjectIds.isEmpty()) {
             compactedObjectIds.forEach(id -> records.add(new ApiMessageAndVersion(new RemoveStreamSetObjectRecord()
                 .setNodeId(nodeId)
                 .setObjectId(id), (short) 0)));
+        } else {
+            ControllerResult<CommitStreamSetObjectResponseData> ret = verifyStreamContinuous(
+                streamRanges, streamObjects, data, resp);
+            if (ret != null) {
+                return ret;
+            }
+            records.addAll(generateNodeWALUncommittedOffsetsRecords(streamRanges, streamObjects, nodeId));
         }
-        records.addAll(NodeWALUncommittedOffsetsRecords.create(nodeId, commitUpdates.nodeEntries().values()));
         logCommitStreamSetObject(data);
         return ControllerResult.atomicOf(records, resp);
     }
@@ -897,134 +876,114 @@ public class StreamControlManager {
         return null;
     }
 
-    private boolean isRedundantObjectCommit(long objectId, List<StreamObject> streamObjects) {
-        S3Object streamSetObject = objectId == NOOP_OBJECT_ID ? null : s3ObjectControlManager.getObject(objectId);
-        if (streamSetObject != null && streamSetObject.getS3ObjectState() == S3ObjectState.COMMITTED) {
-            return true;
+    private ControllerResult<CommitStreamSetObjectResponseData> verifyStreamContinuous(
+        List<ObjectStreamRange> streamRanges, List<StreamObject> streamObjects,
+        CommitStreamSetObjectRequestData req, CommitStreamSetObjectResponseData resp) {
+        Errors continuityCheckResult = verifyStreamContinuous(
+            streamOffsetRanges(streamRanges, streamObjects), req.nodeId());
+        if (continuityCheckResult != Errors.NONE) {
+            log.error("[CommitStreamSetObject] advance check failed. streamSetObjectId={}, nodeId={}, nodeEpoch={}, error={}",
+                req.objectId(), req.nodeId(), req.nodeEpoch(), continuityCheckResult);
+            resp.setErrorCode(continuityCheckResult.code());
+            return ControllerResult.of(Collections.emptyList(), resp);
         }
-        if (objectId != NOOP_OBJECT_ID
-            && (streamSetObject == null || streamSetObject.getS3ObjectState() != S3ObjectState.PREPARED)) {
-            return false;
-        }
-        return streamObjects.stream()
-            .filter(streamObject -> streamsMetadata.containsKey(streamObject.streamId()))
-            .anyMatch(streamObject -> isObjectCommitted(streamObject.objectId()));
+        return null;
     }
 
-    private boolean isObjectCommitted(long objectId) {
-        if (objectId == NOOP_OBJECT_ID) {
-            return false;
-        }
-        S3Object object = s3ObjectControlManager.getObject(objectId);
-        return object != null && object.getS3ObjectState() == S3ObjectState.COMMITTED;
-    }
-
-    private StreamCommitUpdates classifyStreamCommit(
-        List<ObjectStreamRange> streamRanges, List<StreamObject> streamObjects, int nodeId
-    ) {
-        /*
-         * Classify each non-compaction range before emitting any metadata records. A range with an
-         * active entry belongs to the historical lane and advances only that node's raw entry. A
-         * range without one must belong to the current owner and advance the stream logical end.
-         * Both lanes accept a single trim-crossing range because the raw commit start may precede
-         * the current visible stream start.
-         */
-        List<StreamOffsetRange> ranges = Stream.concat(
-                streamRanges.stream().map(range -> new StreamOffsetRange(
-                    range.streamId(), range.startOffset(), range.endOffset())),
-                streamObjects.stream().map(object -> new StreamOffsetRange(
-                    object.streamId(), object.startOffset(), object.endOffset())))
-            .toList();
-        Map<Long, Long> streamEndOffsets = new HashMap<>();
-        Map<Long, NodeWALUncommittedOffset> nodeEntries = new HashMap<>();
-        Set<Long> seenStreams = new HashSet<>();
-        NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
-
+    private Errors verifyStreamContinuous(List<StreamOffsetRange> ranges, int nodeId) {
         for (StreamOffsetRange range : ranges) {
-            if (!seenStreams.add(range.streamId())
-                || range.startOffset() < 0 || range.endOffset() <= range.startOffset()) {
-                return StreamCommitUpdates.error(Errors.OFFSET_NOT_MATCHED);
-            }
             StreamRuntimeMetadata streamMetadata = streamsMetadata.get(range.streamId());
-            NodeWALUncommittedOffset entry = nodeMetadata.uncommittedOffsets().get(range.streamId());
             if (streamMetadata == null) {
-                if (entry != null) {
-                    nodeEntries.put(range.streamId(), tombstone(entry));
-                }
                 continue;
             }
-
             long streamStartOffset = streamMetadata.startOffset();
             if (range.endOffset() <= streamStartOffset) {
                 continue;
             }
-
-            boolean activeHistoricalEntry = entry != null
-                && Math.max(streamStartOffset, entry.startOffset()) < entry.endOffset();
-            if (activeHistoricalEntry) {
+            NodeWALUncommittedOffset entry = historicalWALResponsibility(streamMetadata, nodeId);
+            if (entry != null) {
                 long expectedStartOffset = Math.max(streamStartOffset, entry.startOffset());
-                boolean normal = range.startOffset() == expectedStartOffset;
-                boolean trimCross = entry.startOffset() <= streamStartOffset
-                    && range.startOffset() < streamStartOffset
-                    && range.endOffset() > streamStartOffset;
-                if ((!normal && !trimCross) || range.endOffset() > entry.endOffset()) {
-                    return StreamCommitUpdates.error(Errors.OFFSET_NOT_MATCHED);
+                boolean continuous = range.startOffset() == expectedStartOffset
+                    || entry.startOffset() <= streamStartOffset
+                        && range.startOffset() < streamStartOffset && range.endOffset() > streamStartOffset;
+                if (!continuous || range.endOffset() > entry.endOffset()) {
+                    return Errors.OFFSET_NOT_MATCHED;
                 }
-                nodeEntries.put(range.streamId(), range.endOffset() == entry.endOffset()
-                    ? tombstone(entry)
-                    : new NodeWALUncommittedOffset(range.streamId(), range.endOffset(), entry.endOffset()));
                 continue;
             }
-
+            if (streamMetadata.currentState() != StreamState.OPENED) {
+                return Errors.STREAM_NOT_OPENED;
+            }
             RangeMetadata currentRange = streamMetadata.currentRangeMetadata();
             if (currentRange == null) {
-                return StreamCommitUpdates.error(Errors.STREAM_INNER_ERROR);
+                return Errors.STREAM_INNER_ERROR;
             }
             if (currentRange.nodeId() != nodeId) {
-                return StreamCommitUpdates.error(Errors.STREAM_FENCED);
+                return Errors.STREAM_FENCED;
             }
-            if (streamMetadata.currentState() != StreamState.OPENED) {
-                return StreamCommitUpdates.error(Errors.STREAM_NOT_OPENED);
-            }
-            boolean normal = range.startOffset() == streamMetadata.endOffset();
-            boolean trimCross = streamMetadata.endOffset() == streamStartOffset
-                && range.startOffset() < streamStartOffset
-                && range.endOffset() > streamStartOffset;
-            if (!normal && !trimCross) {
-                return StreamCommitUpdates.error(Errors.OFFSET_NOT_MATCHED);
-            }
-            streamEndOffsets.put(range.streamId(), range.endOffset());
-        }
-        return new StreamCommitUpdates(Errors.NONE, streamEndOffsets, nodeEntries);
-    }
-
-    private static NodeWALUncommittedOffset tombstone(NodeWALUncommittedOffset entry) {
-        return new NodeWALUncommittedOffset(entry.streamId(), entry.endOffset(), entry.endOffset());
-    }
-
-    private StreamCommitUpdates mergeInactiveEntryCleanup(StreamCommitUpdates updates, int nodeId) {
-        Map<Long, NodeWALUncommittedOffset> finalEntries = new HashMap<>(updates.nodeEntries());
-        for (NodeWALUncommittedOffset entry : nodesMetadata.get(nodeId).uncommittedOffsets().values()) {
-            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(entry.streamId());
-            if (streamMetadata == null
-                || Math.max(streamMetadata.startOffset(), entry.startOffset()) >= entry.endOffset()) {
-                finalEntries.put(entry.streamId(), tombstone(entry));
+            boolean continuous = range.startOffset() == streamMetadata.endOffset()
+                || streamMetadata.endOffset() == streamStartOffset
+                    && range.startOffset() < streamStartOffset && range.endOffset() > streamStartOffset;
+            if (!continuous) {
+                return Errors.OFFSET_NOT_MATCHED;
             }
         }
-        return new StreamCommitUpdates(updates.error(), updates.streamEndOffsets(), finalEntries);
+        return Errors.NONE;
     }
 
-    private record StreamCommitUpdates(
-        Errors error,
-        Map<Long, Long> streamEndOffsets,
-        Map<Long, NodeWALUncommittedOffset> nodeEntries
+    private List<ApiMessageAndVersion> generateNodeWALUncommittedOffsetsRecords(
+        List<ObjectStreamRange> streamRanges, List<StreamObject> streamObjects, int nodeId
     ) {
-        private static final StreamCommitUpdates EMPTY = new StreamCommitUpdates(
-            Errors.NONE, Collections.emptyMap(), Collections.emptyMap());
-
-        private static StreamCommitUpdates error(Errors error) {
-            return new StreamCommitUpdates(error, Collections.emptyMap(), Collections.emptyMap());
+        NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
+        if (nodeMetadata == null) {
+            return Collections.emptyList();
         }
+        List<NodeWALUncommittedOffset> offsets = new ArrayList<>();
+        for (StreamOffsetRange range : streamOffsetRanges(streamRanges, streamObjects)) {
+            NodeWALUncommittedOffset entry = nodeMetadata.uncommittedOffsets().get(range.streamId());
+            StreamRuntimeMetadata streamMetadata = streamsMetadata.get(range.streamId());
+            if (entry == null || streamMetadata != null && historicalWALResponsibility(streamMetadata, nodeId) == null) {
+                continue;
+            }
+            if (streamMetadata == null || range.endOffset() == entry.endOffset()) {
+                offsets.add(new NodeWALUncommittedOffset(entry.streamId(), entry.endOffset(), entry.endOffset()));
+            } else if (range.endOffset() > streamMetadata.startOffset()) {
+                offsets.add(new NodeWALUncommittedOffset(entry.streamId(), range.endOffset(), entry.endOffset()));
+            }
+        }
+        return NodeWALUncommittedOffsetsRecords.create(nodeId, offsets);
+    }
+
+    private boolean isCurrentOwnerCommit(long streamId, int nodeId) {
+        StreamRuntimeMetadata streamMetadata = streamsMetadata.get(streamId);
+        RangeMetadata currentRange = streamMetadata == null ? null : streamMetadata.currentRangeMetadata();
+        return currentRange != null && currentRange.nodeId() == nodeId
+            && historicalWALResponsibility(streamMetadata, nodeId) == null;
+    }
+
+    private NodeWALUncommittedOffset historicalWALResponsibility(
+        StreamRuntimeMetadata streamMetadata, int nodeId
+    ) {
+        NodeRuntimeMetadata nodeMetadata = nodesMetadata.get(nodeId);
+        if (nodeMetadata == null) {
+            return null;
+        }
+        NodeWALUncommittedOffset entry = nodeMetadata.uncommittedOffsets().get(streamMetadata.streamId());
+        if (entry == null || Math.max(streamMetadata.startOffset(), entry.startOffset()) >= entry.endOffset()) {
+            return null;
+        }
+        return entry;
+    }
+
+    private static List<StreamOffsetRange> streamOffsetRanges(
+        List<ObjectStreamRange> streamRanges, List<StreamObject> streamObjects
+    ) {
+        return Stream.concat(
+                streamRanges.stream().map(range -> new StreamOffsetRange(
+                    range.streamId(), range.startOffset(), range.endOffset())),
+                streamObjects.stream().map(object -> new StreamOffsetRange(
+                    object.streamId(), object.startOffset(), object.endOffset())))
+            .collect(Collectors.toList());
     }
 
     /**
