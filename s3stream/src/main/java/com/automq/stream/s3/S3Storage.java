@@ -905,11 +905,11 @@ public class S3Storage implements Storage {
         public void trim(RecordOffset recordOffset, CompletableFuture<Void> cf) {
             inflightTrims.add(cf);
             cf.whenComplete((nil, ex) -> inflightTrims.remove(cf));
-            Pair<RecordOffset, CompletableFuture<Void>> trim = Pair.of(recordOffset, cf);
             if (delayMillis == 0) {
-                run(trim);
+                LOGGER.info("try trim WAL to {}", recordOffset);
+                FutureUtil.propagate(deltaWAL.trim(recordOffset), cf);
             } else {
-                offsets.add(trim);
+                offsets.add(Pair.of(recordOffset, cf));
                 Threads.COMMON_SCHEDULER.schedule(() -> {
                     run();
                 }, delayMillis, TimeUnit.MILLISECONDS);
@@ -917,22 +917,20 @@ public class S3Storage implements Storage {
         }
 
         private void run() {
-            Pair<RecordOffset, CompletableFuture<Void>> trim = offsets.poll();
-            if (trim == null) {
+            Pair<RecordOffset, CompletableFuture<Void>> pair = offsets.poll();
+            if (pair == null) {
                 return;
             }
-            run(trim);
-        }
-
-        private void run(Pair<RecordOffset, CompletableFuture<Void>> trim) {
-            LOGGER.info("try trim WAL to {}", trim.getKey());
-            FutureUtil.propagate(deltaWAL.trim(trim.getKey()), trim.getValue());
+            LOGGER.info("try trim WAL to {}", pair.getKey());
+            FutureUtil.propagate(deltaWAL.trim(pair.getKey()), pair.getValue());
         }
 
         public void close() {
             List<Pair<RecordOffset, CompletableFuture<Void>>> pending = new ArrayList<>();
             offsets.drainTo(pending);
-            pending.forEach(this::run);
+            for (Pair<RecordOffset, CompletableFuture<Void>> pair : pending) {
+                FutureUtil.propagate(deltaWAL.trim(pair.getKey()), pair.getValue());
+            }
             CompletableFuture.allOf(inflightTrims.toArray(new CompletableFuture[0])).join();
         }
     }
