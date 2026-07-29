@@ -21,7 +21,6 @@ package org.apache.kafka.image;
 import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
 import org.apache.kafka.image.writer.ImageWriter;
 import org.apache.kafka.image.writer.ImageWriterOptions;
-import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
 import org.apache.kafka.metadata.stream.S3StreamSetObject;
 import org.apache.kafka.server.common.ApiMessageAndVersion;
 
@@ -30,9 +29,7 @@ import com.automq.stream.s3.metadata.S3StreamConstant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 public class NodeS3StreamSetObjectMetadataImage {
@@ -41,7 +38,6 @@ public class NodeS3StreamSetObjectMetadataImage {
     private final int nodeId;
     private final long nodeEpoch;
     private final DeltaList<S3StreamSetObject> s3Objects;
-    private final Map<Long, NodeWALUncommittedOffset> uncommittedOffsets;
     private final StreamOffsetIndexMap offsetIndexMap = new StreamOffsetIndexMap(100000);
 
     // this should be created only once in each image and not be modified
@@ -50,15 +46,9 @@ public class NodeS3StreamSetObjectMetadataImage {
 
     public NodeS3StreamSetObjectMetadataImage(int nodeId, long nodeEpoch,
         DeltaList<S3StreamSetObject> streamSetObjects) {
-        this(nodeId, nodeEpoch, streamSetObjects, Collections.emptyMap());
-    }
-
-    NodeS3StreamSetObjectMetadataImage(int nodeId, long nodeEpoch,
-        DeltaList<S3StreamSetObject> streamSetObjects, Map<Long, NodeWALUncommittedOffset> uncommittedOffsets) {
         this.nodeId = nodeId;
         this.nodeEpoch = nodeEpoch;
         this.s3Objects = streamSetObjects;
-        this.uncommittedOffsets = Collections.unmodifiableMap(new HashMap<>(uncommittedOffsets));
     }
 
     @Override
@@ -70,13 +60,12 @@ public class NodeS3StreamSetObjectMetadataImage {
             return false;
         }
         NodeS3StreamSetObjectMetadataImage that = (NodeS3StreamSetObjectMetadataImage) o;
-        return nodeId == that.nodeId && nodeEpoch == that.nodeEpoch && Objects.equals(s3Objects, that.s3Objects)
-            && Objects.equals(uncommittedOffsets, that.uncommittedOffsets);
+        return nodeId == that.nodeId && nodeEpoch == that.nodeEpoch && Objects.equals(s3Objects, that.s3Objects);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(nodeId, nodeEpoch, s3Objects, uncommittedOffsets);
+        return Objects.hash(nodeId, nodeEpoch, s3Objects);
     }
 
     public void write(ImageWriter writer, ImageWriterOptions options) {
@@ -88,13 +77,6 @@ public class NodeS3StreamSetObjectMetadataImage {
 
     public DeltaList<S3StreamSetObject> getObjects() {
         return s3Objects;
-    }
-
-    /**
-     * Return the immutable raw historical WAL responsibility entries for this node.
-     */
-    public Map<Long, NodeWALUncommittedOffset> uncommittedOffsets() {
-        return uncommittedOffsets;
     }
 
     public List<S3StreamSetObject> orderList() {

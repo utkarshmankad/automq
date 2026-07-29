@@ -29,6 +29,7 @@ import kafka.cluster.PartitionSnapshot
 import kafka.log.LocalLog.CleanedFileSuffix
 import kafka.log._
 import kafka.log.streamaspect.ElasticLogFileRecords.{BatchIteratorRecordsAdaptor, PooledMemoryRecords}
+import kafka.log.streamaspect.reassignment.FastPartitionReassignmentManager
 import kafka.metrics.KafkaMetricsUtil
 import kafka.utils.{CoreUtils, Logging}
 import org.apache.kafka.common.errors.s3.StreamFencedException

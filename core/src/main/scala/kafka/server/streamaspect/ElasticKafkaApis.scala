@@ -7,7 +7,8 @@ import com.automq.stream.utils.threads.S3StreamThreadPoolMonitor
 import com.yammer.metrics.core.Histogram
 import kafka.automq.interceptor.{ClientIdMetadata, NoopTrafficInterceptor, ProduceRequestArgs, TrafficInterceptor}
 import kafka.coordinator.transaction.TransactionCoordinator
-import kafka.log.streamaspect.{ElasticLogManager, FastPartitionReassignmentManager, PartitionHandoff, ReadHint}
+import kafka.log.streamaspect.{ElasticLogManager, ReadHint}
+import kafka.log.streamaspect.reassignment.{FastPartitionReassignmentManager, PartitionHandoff}
 import kafka.metrics.KafkaMetricsUtil
 import kafka.network.RequestChannel
 import kafka.server.QuotaFactory.QuotaManagers

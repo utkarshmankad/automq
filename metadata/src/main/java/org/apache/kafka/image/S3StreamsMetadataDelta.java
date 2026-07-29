@@ -31,6 +31,7 @@ import org.apache.kafka.common.metadata.S3StreamEndOffsetsRecord;
 import org.apache.kafka.common.metadata.S3StreamObjectRecord;
 import org.apache.kafka.common.metadata.S3StreamRecord;
 import org.apache.kafka.common.metadata.S3StreamSetObjectRecord;
+import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
 import org.apache.kafka.metadata.stream.S3StreamEndOffsetsCodec;
 import org.apache.kafka.metadata.stream.S3StreamSetObject;
 import org.apache.kafka.metadata.stream.StreamEndOffset;
@@ -39,6 +40,7 @@ import org.apache.kafka.timeline.TimelineHashMap;
 
 import com.automq.stream.s3.metadata.StreamOffsetRange;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -56,6 +58,9 @@ public final class S3StreamsMetadataDelta {
     private final Map<Long, S3StreamMetadataDelta> changedStreams = new HashMap<>();
 
     private final Map<Integer, NodeS3WALMetadataDelta> changedNodes = new HashMap<>();
+    private final Map<NodeWALUncommittedOffsetKey, NodeWALUncommittedOffset> changedUncommittedOffsets =
+        new HashMap<>();
+    private final Set<NodeWALUncommittedOffsetKey> removedUncommittedOffsets = new HashSet<>();
 
     private final Set<Long> newStreams = new HashSet<>();
     private final Set<Long> deletedStreams = new HashSet<>();
@@ -98,7 +103,18 @@ public final class S3StreamsMetadataDelta {
      * Replay a chunk of node WAL responsibility entry upserts and tombstones.
      */
     public void replay(NodeWALUncommittedOffsetsRecord record) {
-        getOrCreateNodeStreamMetadataDelta(record.nodeId()).replay(record);
+        getOrCreateNodeStreamMetadataDelta(record.nodeId());
+        for (NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset entry : record.entries()) {
+            NodeWALUncommittedOffsetKey key = new NodeWALUncommittedOffsetKey(record.nodeId(), entry.streamId());
+            if (entry.startOffset() < entry.endOffset()) {
+                changedUncommittedOffsets.put(key, new NodeWALUncommittedOffset(
+                    entry.streamId(), entry.startOffset(), entry.endOffset()));
+                removedUncommittedOffsets.remove(key);
+            } else if (entry.startOffset() == entry.endOffset()) {
+                changedUncommittedOffsets.remove(key);
+                removedUncommittedOffsets.add(key);
+            }
+        }
         deletedNodes.remove(record.nodeId());
     }
 
@@ -171,6 +187,11 @@ public final class S3StreamsMetadataDelta {
                 delta.finishSnapshot();
             }
         }
+        image.uncommittedOffsets().keySet().forEach(key -> {
+            if (!changedUncommittedOffsets.containsKey(key)) {
+                removedUncommittedOffsets.add(key);
+            }
+        });
         for (Long streamId : image.streamEndOffsets().keySet()) {
             if (!changedStreamEndOffsets.containsKey(streamId)) {
                 // Null marks an end-offset deletion during snapshot finalization.
@@ -217,6 +238,7 @@ public final class S3StreamsMetadataDelta {
         TimelineHashMap<Long, Long> newStreamEndOffsets;
         TimelineHashMap<Long, S3StreamMetadataImage> newStreamMetadataMap;
         TimelineHashMap<Integer, NodeS3StreamSetObjectMetadataImage> newNodeMetadataMap;
+        TimelineHashMap<NodeWALUncommittedOffsetKey, NodeWALUncommittedOffset> newUncommittedOffsets;
         TimelineHashMap<TopicIdPartition, Set<Long>> partition2streams;
         TimelineHashMap<Long, TopicIdPartition> stream2partition;
         if (registry == RegistryRef.NOOP) {
@@ -224,12 +246,14 @@ public final class S3StreamsMetadataDelta {
             newStreamEndOffsets = new TimelineHashMap<>(registry.registry(), 100000);
             newStreamMetadataMap = new TimelineHashMap<>(registry.registry(), 100000);
             newNodeMetadataMap = new TimelineHashMap<>(registry.registry(), 100);
+            newUncommittedOffsets = new TimelineHashMap<>(registry.registry(), 100000);
             partition2streams = new TimelineHashMap<>(registry.registry(), 100000);
             stream2partition = new TimelineHashMap<>(registry.registry(), 100000);
         } else {
             newStreamEndOffsets = image.timelineStreamEndOffsets();
             newStreamMetadataMap = image.timelineStreamMetadata();
             newNodeMetadataMap = image.timelineNodeMetadata();
+            newUncommittedOffsets = image.timelineUncommittedOffsets();
             partition2streams = image.partition2streams();
             stream2partition = image.stream2partition();
         }
@@ -258,6 +282,18 @@ public final class S3StreamsMetadataDelta {
             this.changedNodes.forEach((nodeId, delta) -> newNodeMetadataMap.put(nodeId, delta.apply()));
             // remove the deleted nodes
             deletedNodes.forEach(newNodeMetadataMap::remove);
+
+            changedUncommittedOffsets.forEach(newUncommittedOffsets::put);
+            removedUncommittedOffsets.forEach(newUncommittedOffsets::remove);
+            if (!deletedNodes.isEmpty()) {
+                List<NodeWALUncommittedOffsetKey> deletedNodeOffsets = new ArrayList<>();
+                newUncommittedOffsets.keySet().forEach(key -> {
+                    if (deletedNodes.contains(key.nodeId())) {
+                        deletedNodeOffsets.add(key);
+                    }
+                });
+                deletedNodeOffsets.forEach(newUncommittedOffsets::remove);
+            }
 
             Map<TopicIdPartition, Set<Long>> newPartition2streams = new HashMap<>();
             Function<TopicIdPartition, Set<Long>> getPartitionStreams = k -> {
@@ -299,7 +335,7 @@ public final class S3StreamsMetadataDelta {
         });
         registry = registry.next();
         return new S3StreamsMetadataImage(currentAssignedStreamId, registry, newStreamMetadataMap, newNodeMetadataMap,
-            partition2streams, stream2partition, newStreamEndOffsets);
+            newUncommittedOffsets, partition2streams, stream2partition, newStreamEndOffsets);
     }
 
     @Override

@@ -22,6 +22,7 @@ import org.apache.kafka.common.metadata.AssignedStreamIdRecord;
 import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
 import org.apache.kafka.common.metadata.NodeWALUncommittedOffsetsRecord;
 import org.apache.kafka.common.metadata.RangeRecord;
+import org.apache.kafka.common.metadata.RemoveNodeWALMetadataRecord;
 import org.apache.kafka.common.metadata.RemoveS3StreamRecord;
 import org.apache.kafka.common.metadata.S3StreamEndOffsetsRecord;
 import org.apache.kafka.common.metadata.S3StreamRecord;
@@ -141,7 +142,8 @@ public class S3StreamsMetadataImageTest {
         RecordTestUtils.replayAll(delta0, List.of(record0));
         S3StreamsMetadataImage image1 = new S3StreamsMetadataImage(0, RegistryRef.NOOP, new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
             new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
-            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
+            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
+            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
         assertEquals(image1, delta0.apply());
         testToImageAndBack(image1);
 
@@ -150,7 +152,9 @@ public class S3StreamsMetadataImageTest {
         S3StreamsMetadataDelta delta1 = new S3StreamsMetadataDelta(image1);
         RecordTestUtils.replayAll(delta1, List.of(record1));
         S3StreamsMetadataImage image2 = new S3StreamsMetadataImage(10, RegistryRef.NOOP, new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
-            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
+            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
+            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
+            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
         assertEquals(image2, delta1.apply());
     }
 
@@ -158,7 +162,8 @@ public class S3StreamsMetadataImageTest {
     public void testImage_compatible() {
         S3StreamsMetadataImage image = new S3StreamsMetadataImage(0, RegistryRef.NOOP, new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
             new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
-            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
+            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0),
+            new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
         S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(image);
         delta.replay(new S3StreamRecord().setStreamId(233L));
         delta.replay((S3StreamSetObjectRecord) new S3StreamSetObject(0, 1, List.of(new StreamOffsetRange(233L, 100, 200L)), 0).toRecord(AutoMQVersion.V0).message());
@@ -217,17 +222,41 @@ public class S3StreamsMetadataImageTest {
         delta.replay(uncommittedRecord(BROKER0, STREAM0, 10L, 20L));
         S3StreamsMetadataImage image = delta.apply();
         assertEquals(new NodeWALUncommittedOffset(STREAM0, 10L, 20L),
-            image.getNodeMetadata(BROKER0).uncommittedOffsets().get(STREAM0));
+            image.getNodeWALUncommittedOffset(BROKER0, STREAM0));
 
+        S3StreamsMetadataImage previousImage = image;
         delta = new S3StreamsMetadataDelta(image);
         delta.replay(uncommittedRecord(BROKER0, STREAM0, 15L, 20L));
         image = delta.apply();
         assertEquals(new NodeWALUncommittedOffset(STREAM0, 15L, 20L),
-            image.getNodeMetadata(BROKER0).uncommittedOffsets().get(STREAM0));
+            image.getNodeWALUncommittedOffset(BROKER0, STREAM0));
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 10L, 20L),
+            previousImage.getNodeWALUncommittedOffset(BROKER0, STREAM0));
 
         delta = new S3StreamsMetadataDelta(image);
         delta.replay(uncommittedRecord(BROKER0, STREAM0, 20L, 20L));
-        assertTrue(delta.apply().getNodeMetadata(BROKER0).uncommittedOffsets().isEmpty());
+        assertTrue(delta.apply().nodeWALUncommittedOffsets(BROKER0).isEmpty());
+    }
+
+    /**
+     * Given node-scoped responsibility entries, verify deleting one node removes only its entries.
+     */
+    @Test
+    public void testNodeWALUncommittedOffsetsAreRemovedWithNode() {
+        S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
+        delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER0));
+        delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER1));
+        delta.replay(uncommittedRecord(BROKER0, STREAM0, 10L, 20L));
+        delta.replay(uncommittedRecord(BROKER1, STREAM1, 30L, 40L));
+        S3StreamsMetadataImage image = delta.apply();
+
+        delta = new S3StreamsMetadataDelta(image);
+        delta.replay(new RemoveNodeWALMetadataRecord().setNodeId(BROKER0));
+        image = delta.apply();
+
+        assertTrue(image.nodeWALUncommittedOffsets(BROKER0).isEmpty());
+        assertEquals(new NodeWALUncommittedOffset(STREAM1, 30L, 40L),
+            image.getNodeWALUncommittedOffset(BROKER1, STREAM1));
     }
 
     /**
@@ -275,7 +304,7 @@ public class S3StreamsMetadataImageTest {
         S3StreamsMetadataDelta snapshotDelta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
         RecordTestUtils.replayAll(snapshotDelta, writer.records());
         Map<Long, NodeWALUncommittedOffset> snapshotOffsets = snapshotDelta.apply()
-            .getNodeMetadata(BROKER0).uncommittedOffsets();
+            .nodeWALUncommittedOffsets(BROKER0);
         assertEquals(10_001, snapshotOffsets.size());
         assertEquals(new NodeWALUncommittedOffset(STREAM0, 100L, 200L), snapshotOffsets.get(STREAM0));
         assertFalse(snapshotOffsets.containsKey(STREAM1));
@@ -301,7 +330,7 @@ public class S3StreamsMetadataImageTest {
         delta.replay(uncommittedRecord(BROKER0, STREAM1, 5L, 10L));
         delta.finishSnapshot();
         Map<Long, NodeWALUncommittedOffset> offsets = delta.apply()
-            .getNodeMetadata(BROKER0).uncommittedOffsets();
+            .nodeWALUncommittedOffsets(BROKER0);
         assertEquals(Map.of(STREAM1, new NodeWALUncommittedOffset(STREAM1, 5L, 10L)), offsets);
     }
 
@@ -415,6 +444,7 @@ public class S3StreamsMetadataImageTest {
             ref,
             streamMetadataMap,
             nodeMetadataMap, new TimelineHashMap<>(ref.registry(), 0),
+            new TimelineHashMap<>(ref.registry(), 0),
             new TimelineHashMap<>(ref.registry(), 0),
             new TimelineHashMap<>(ref.registry(), 0));
 
@@ -581,6 +611,7 @@ public class S3StreamsMetadataImageTest {
         ref = ref.next();
         S3StreamsMetadataImage streamsImage = new S3StreamsMetadataImage(STREAM0, ref, streamMetadataMap,
             nodeMetadataMap, new TimelineHashMap<>(ref.registry(), 0), new TimelineHashMap<>(ref.registry(), 0),
+            new TimelineHashMap<>(ref.registry(), 0),
             new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
 
         InRangeObjects objects = streamsImage.getObjects(STREAM0, 22L, 55, 4, defaultRangeGetter).get();
@@ -613,7 +644,8 @@ public class S3StreamsMetadataImageTest {
         nodeMetadataMap.put(BROKER0, broker0WALMetadataImage);
         ref = ref.next();
         return new S3StreamsMetadataImage(STREAM0, ref, streamMetadataMap,
-            nodeMetadataMap, new TimelineHashMap<>(ref.registry(), 0), new TimelineHashMap<>(ref.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
+            nodeMetadataMap, new TimelineHashMap<>(ref.registry(), 0), new TimelineHashMap<>(ref.registry(), 0),
+            new TimelineHashMap<>(ref.registry(), 0), new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
     }
 
     private S3StreamsMetadataImage generateStreamImage(long streamId, Range<Long> streamObjectRange,
@@ -662,6 +694,7 @@ public class S3StreamsMetadataImageTest {
         ref = ref.next();
         return new S3StreamsMetadataImage(streamId, ref, streamMetadataMap,
             nodeMetadataMap, new TimelineHashMap<>(ref.registry(), 0), new TimelineHashMap<>(ref.registry(), 0),
+            new TimelineHashMap<>(ref.registry(), 0),
             new TimelineHashMap<>(RegistryRef.NOOP.registry(), 0));
     }
 

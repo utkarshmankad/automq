@@ -199,20 +199,19 @@ public class S3StreamTest {
     }
 
     /**
-     * Given a V6 force upload fails before Controller close completes, when the source is closing, then the failure
-     * reaches the close caller and the source remains closed to new appends.
+     * Given a V6 force upload fails, when Controller fast close succeeds, then close succeeds independently and the
+     * source remains closed to new appends.
      */
     @Test
-    public void testV6ForceUploadFailureIsVisibleAndAppendRemainsRejected() {
+    public void testV6ForceUploadFailureDoesNotFailCloseAndAppendRemainsRejected() {
         RuntimeException uploadFailure = new RuntimeException("upload failed");
         when(streamManager.isFastCloseSupported()).thenReturn(true);
         when(storage.forceUpload(233L)).thenReturn(CompletableFuture.failedFuture(uploadFailure));
-        when(streamManager.closeStream(233L, 1L, 233L)).thenReturn(new CompletableFuture<>());
+        when(streamManager.closeStream(233L, 1L, 233L)).thenReturn(CompletableFuture.completedFuture(null));
 
         CompletableFuture<Void> close = stream.close();
 
-        ExecutionException closeException = assertThrows(ExecutionException.class, close::get);
-        assertEquals(uploadFailure, closeException.getCause());
+        close.join();
         assertThrows(ExecutionException.class, () -> stream.append(mock(RecordBatch.class)).get());
     }
 

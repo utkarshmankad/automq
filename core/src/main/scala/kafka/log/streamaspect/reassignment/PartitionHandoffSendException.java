@@ -16,30 +16,30 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package kafka.log.streamaspect;
+package kafka.log.streamaspect.reassignment;
 
 import java.util.Locale;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 
 /** Reports why a partition handoff send did not complete successfully. */
-final class PartitionHandoffSendException extends RuntimeException {
+public final class PartitionHandoffSendException extends RuntimeException {
     private final Reason reason;
 
-    PartitionHandoffSendException(Reason reason) {
+    public PartitionHandoffSendException(Reason reason) {
         this(reason, null);
     }
 
-    PartitionHandoffSendException(Reason reason, Throwable cause) {
+    public PartitionHandoffSendException(Reason reason, Throwable cause) {
         super(reason.logValue(), cause);
         this.reason = reason;
     }
 
-    Reason reason() {
+    public Reason reason() {
         return reason;
     }
 
-    static PartitionHandoffSendException from(Throwable exception) {
+    public static PartitionHandoffSendException from(Throwable exception) {
         Throwable cause = exception;
         while ((cause instanceof CompletionException || cause instanceof ExecutionException)
             && cause.getCause() != null) {
@@ -50,13 +50,13 @@ final class PartitionHandoffSendException extends RuntimeException {
             : new PartitionHandoffSendException(Reason.SEND_FAILURE, cause);
     }
 
-    enum Reason {
+    public enum Reason {
         NOT_ATTEMPTED,
         SEND_FAILURE,
         SEND_TIMEOUT,
         HANDOFF_TOO_LARGE;
 
-        String logValue() {
+        public String logValue() {
             return name().toLowerCase(Locale.ROOT);
         }
     }

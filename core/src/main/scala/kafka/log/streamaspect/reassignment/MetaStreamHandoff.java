@@ -17,7 +17,7 @@
  * limitations under the License.
  */
 
-package kafka.log.streamaspect;
+package kafka.log.streamaspect.reassignment;
 
 import java.util.List;
 

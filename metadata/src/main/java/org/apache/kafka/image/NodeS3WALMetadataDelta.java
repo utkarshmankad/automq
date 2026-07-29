@@ -18,10 +18,8 @@
 package org.apache.kafka.image;
 
 import org.apache.kafka.common.metadata.NodeWALMetadataRecord;
-import org.apache.kafka.common.metadata.NodeWALUncommittedOffsetsRecord;
 import org.apache.kafka.common.metadata.RemoveStreamSetObjectRecord;
 import org.apache.kafka.common.metadata.S3StreamSetObjectRecord;
-import org.apache.kafka.metadata.stream.NodeWALUncommittedOffset;
 import org.apache.kafka.metadata.stream.S3StreamSetObject;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -41,8 +39,6 @@ public class NodeS3WALMetadataDelta {
     private final Map<Long/*objectId*/, S3StreamSetObject> addedS3StreamSetObjects = new HashMap<>();
 
     private final Set<Long/*objectId*/> removedS3StreamSetObjects = new HashSet<>();
-    private final Map<Long, NodeWALUncommittedOffset> changedUncommittedOffsets = new HashMap<>();
-    private final Set<Long> removedUncommittedOffsets = new HashSet<>();
     private boolean snapshotReplay = false;
 
     public NodeS3WALMetadataDelta(NodeS3StreamSetObjectMetadataImage image) {
@@ -68,32 +64,11 @@ public class NodeS3WALMetadataDelta {
         addedS3StreamSetObjects.remove(record.objectId());
     }
 
-    /**
-     * Replay entry upserts and equal-boundary tombstones for this node.
-     */
-    public void replay(NodeWALUncommittedOffsetsRecord record) {
-        for (NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset entry : record.entries()) {
-            if (entry.startOffset() < entry.endOffset()) {
-                changedUncommittedOffsets.put(entry.streamId(), new NodeWALUncommittedOffset(
-                    entry.streamId(), entry.startOffset(), entry.endOffset()));
-                removedUncommittedOffsets.remove(entry.streamId());
-            } else if (entry.startOffset() == entry.endOffset()) {
-                changedUncommittedOffsets.remove(entry.streamId());
-                removedUncommittedOffsets.add(entry.streamId());
-            }
-        }
-    }
-
     public void finishSnapshot() {
         snapshotReplay = true;
         image.getObjects().toList().forEach(object -> {
             if (!addedS3StreamSetObjects.containsKey(object.objectId())) {
                 removedS3StreamSetObjects.add(object.objectId());
-            }
-        });
-        image.uncommittedOffsets().keySet().forEach(streamId -> {
-            if (!changedUncommittedOffsets.containsKey(streamId)) {
-                removedUncommittedOffsets.add(streamId);
             }
         });
     }
@@ -126,11 +101,7 @@ public class NodeS3WALMetadataDelta {
             addedS3StreamSetObjects.values().forEach(streamSetObjects::add);
             removedS3StreamSetObjects.forEach(id -> streamSetObjects.remove(obj -> Objects.equals(obj.objectId(), id)));
         }
-        Map<Long, NodeWALUncommittedOffset> uncommittedOffsets = new HashMap<>(image.uncommittedOffsets());
-        removedUncommittedOffsets.forEach(uncommittedOffsets::remove);
-        uncommittedOffsets.putAll(changedUncommittedOffsets);
-        return new NodeS3StreamSetObjectMetadataImage(this.nodeId, this.nodeEpoch, streamSetObjects,
-            uncommittedOffsets);
+        return new NodeS3StreamSetObjectMetadataImage(this.nodeId, this.nodeEpoch, streamSetObjects);
     }
 
 }

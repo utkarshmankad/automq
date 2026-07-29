@@ -16,9 +16,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package kafka.log.streamaspect;
+package kafka.log.streamaspect.reassignment;
 
-import kafka.automq.zerozone.AsyncSender;
+import kafka.automq.utils.AsyncSender;
 
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.message.AutomqPreparePartitionHandoffRequestData;
@@ -36,31 +36,25 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
  * Sends optional partition handoff hints in bounded, per-target batches.
  * A failed, lost, timed-out, or oversized send always resolves to fallback and is never retried here.
- * After a timeout, that target remains quarantined until the outstanding transport request settles.
  *
- * <p>This class is thread-safe. It owns transient per-target queues for its lifetime and retains one empty target
- * state after that target is first used. The supplied scheduler and network sender remain caller-owned and are not
- * closed by this class; callers should discard the sender with its broker lifecycle.
+ * <p>This class is thread-safe. The supplied network sender remains caller-owned and is not closed by this class;
+ * callers should discard the sender with its broker lifecycle.
  */
 public final class PartitionHandoffSender {
     public static final int DEFAULT_MAX_REQUEST_BODY_SIZE = 32 * 1024 * 1024;
-    public static final long LINGER_MS = 1;
-    public static final long DEFAULT_TIMEOUT_MS = 100;
+    public static final int DEFAULT_TIMEOUT_MS = 100;
     private static final short API_VERSION = 0;
     private static final int REQUEST_TAGGED_FIELDS_SIZE = 1;
     private static final int SINGLE_HANDOFF_ENVELOPE_SIZE =
         REQUEST_TAGGED_FIELDS_SIZE + ByteUtils.sizeOfUnsignedVarint(2);
 
     private final RequestSender requestSender;
-    private final ScheduledExecutorService scheduler;
     private final int maximumRequestBodySize;
     private final long timeoutMs;
     private final Map<Node, TargetQueue> targets = new ConcurrentHashMap<>();
@@ -69,23 +63,20 @@ public final class PartitionHandoffSender {
      * Creates a sender using the standard broker network client and ticket 09 defaults.
      *
      * @param asyncSender broker network client
-     * @param scheduler scheduler used only for linger and the independent send timeout
      */
-    public PartitionHandoffSender(AsyncSender asyncSender, ScheduledExecutorService scheduler) {
-        this(adapt(asyncSender), scheduler, DEFAULT_MAX_REQUEST_BODY_SIZE, DEFAULT_TIMEOUT_MS);
+    public PartitionHandoffSender(AsyncSender asyncSender) {
+        this(adapt(asyncSender), DEFAULT_MAX_REQUEST_BODY_SIZE, DEFAULT_TIMEOUT_MS);
     }
 
     /**
      * Creates a sender with explicit request-size and timeout bounds.
      *
      * @param requestSender broker request boundary
-     * @param scheduler scheduler used for linger and timeout
      * @param maximumRequestBodySize maximum actual encoded request-body bytes
      * @param timeoutMs independent send timeout in milliseconds
      */
     public PartitionHandoffSender(
         RequestSender requestSender,
-        ScheduledExecutorService scheduler,
         int maximumRequestBodySize,
         long timeoutMs
     ) {
@@ -96,7 +87,6 @@ public final class PartitionHandoffSender {
             throw new IllegalArgumentException("timeoutMs must be positive");
         }
         this.requestSender = requestSender;
-        this.scheduler = scheduler;
         this.maximumRequestBodySize = maximumRequestBodySize;
         this.timeoutMs = timeoutMs;
     }
@@ -150,57 +140,31 @@ public final class PartitionHandoffSender {
 
     private final class TargetQueue {
         private final Node target;
-        private final Deque<Batch> ready = new ArrayDeque<>();
-        private Batch pending;
-        private Batch inflight;
-        private Batch timedOut;
+        private final Deque<PendingHandoff> queue = new ArrayDeque<>();
+        private boolean inflight;
 
         private TargetQueue(Node target) {
             this.target = target;
         }
 
         private synchronized void add(PendingHandoff handoff) {
-            if (timedOut != null) {
-                handoff.result.completeExceptionally(
-                    new PartitionHandoffSendException(PartitionHandoffSendException.Reason.SEND_TIMEOUT));
-                return;
-            }
-            if (pending == null) {
-                pending = new Batch();
-                scheduleLinger(pending);
-            } else if (pending.encodedSizeWith(handoff) > maximumRequestBodySize) {
-                ready.add(pending);
-                pending = new Batch();
-                scheduleLinger(pending);
-            }
-            pending.handoffs.add(handoff);
-            pending.handoffBytes += Batch.encodedHandoffSize(handoff.handoff);
-            if (pending.encodedSize() == maximumRequestBodySize) {
-                ready.add(pending);
-                pending = null;
-            }
-            sendNext();
-        }
-
-        private void scheduleLinger(Batch batch) {
-            scheduler.schedule(() -> onLinger(batch), LINGER_MS, TimeUnit.MILLISECONDS);
-        }
-
-        private synchronized void onLinger(Batch batch) {
-            if (pending != batch) {
-                return;
-            }
-            ready.add(batch);
-            pending = null;
+            queue.add(handoff);
             sendNext();
         }
 
         private void sendNext() {
-            if (inflight != null || ready.isEmpty()) {
+            if (inflight || queue.isEmpty()) {
                 return;
             }
-            Batch batch = ready.remove();
-            inflight = batch;
+            Batch batch = new Batch();
+            while (!queue.isEmpty() && batch.encodedSizeWith(queue.peek()) <= maximumRequestBodySize) {
+                batch.add(queue.remove());
+            }
+            inflight = true;
+            send(batch);
+        }
+
+        private void send(Batch batch) {
             AutomqPreparePartitionHandoffRequest.Builder builder =
                 new AutomqPreparePartitionHandoffRequest.Builder(requestData(batch.values()));
             CompletableFuture<AutomqPreparePartitionHandoffResponse> response;
@@ -211,10 +175,11 @@ public final class PartitionHandoffSender {
                     PartitionHandoffSendException.Reason.SEND_FAILURE, exception));
                 return;
             }
-            batch.timeout = scheduler.schedule(
-                () -> timeout(batch), timeoutMs, TimeUnit.MILLISECONDS);
-            response.whenComplete((value, exception) -> {
-                if (exception != null || value.data().errorCode() != Errors.NONE.code()) {
+            response.orTimeout(timeoutMs, TimeUnit.MILLISECONDS).whenComplete((value, exception) -> {
+                if (isTimeout(exception)) {
+                    complete(batch, new PartitionHandoffSendException(
+                        PartitionHandoffSendException.Reason.SEND_TIMEOUT, exception));
+                } else if (exception != null || value.data().errorCode() != Errors.NONE.code()) {
                     complete(batch, new PartitionHandoffSendException(
                         PartitionHandoffSendException.Reason.SEND_FAILURE, exception));
                 } else {
@@ -223,37 +188,8 @@ public final class PartitionHandoffSender {
             });
         }
 
-        private synchronized void timeout(Batch batch) {
-            if (inflight != batch) {
-                return;
-            }
-            timedOut = batch;
-            inflight = null;
-            PartitionHandoffSendException exception = new PartitionHandoffSendException(
-                PartitionHandoffSendException.Reason.SEND_TIMEOUT);
-            batch.handoffs.forEach(handoff -> handoff.result.completeExceptionally(exception));
-            ready.forEach(readyBatch ->
-                readyBatch.handoffs.forEach(handoff ->
-                    handoff.result.completeExceptionally(exception)));
-            ready.clear();
-            if (pending != null) {
-                pending.handoffs.forEach(handoff ->
-                    handoff.result.completeExceptionally(exception));
-                pending = null;
-            }
-        }
-
         private synchronized void complete(Batch batch, PartitionHandoffSendException exception) {
-            if (inflight != batch) {
-                if (timedOut == batch) {
-                    timedOut = null;
-                }
-                return;
-            }
-            inflight = null;
-            if (batch.timeout != null) {
-                batch.timeout.cancel(false);
-            }
+            inflight = false;
             batch.handoffs.forEach(handoff -> {
                 if (exception == null) {
                     handoff.result.complete(null);
@@ -268,19 +204,19 @@ public final class PartitionHandoffSender {
     private static final class Batch {
         private final List<PendingHandoff> handoffs = new ArrayList<>();
         private int handoffBytes;
-        private ScheduledFuture<?> timeout;
 
         private Collection<PartitionHandoff> values() {
             return handoffs.stream().map(pending -> pending.handoff).collect(Collectors.toList());
         }
 
+        private void add(PendingHandoff handoff) {
+            handoffs.add(handoff);
+            handoffBytes += encodedHandoffSize(handoff.handoff);
+        }
+
         private int encodedSizeWith(PendingHandoff additional) {
             return encodedSize(handoffs.size() + 1,
                 handoffBytes + encodedHandoffSize(additional.handoff));
-        }
-
-        private int encodedSize() {
-            return encodedSize(handoffs.size(), handoffBytes);
         }
 
         private static int encodedSize(int handoffCount, int handoffBytes) {
@@ -323,5 +259,10 @@ public final class PartitionHandoffSender {
 
     private static CompletableFuture<Void> failed(PartitionHandoffSendException.Reason reason) {
         return CompletableFuture.failedFuture(new PartitionHandoffSendException(reason));
+    }
+
+    private static boolean isTimeout(Throwable exception) {
+        return exception instanceof java.util.concurrent.TimeoutException
+            || exception instanceof org.apache.kafka.common.errors.TimeoutException;
     }
 }

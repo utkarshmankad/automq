@@ -466,25 +466,16 @@ public class S3Stream implements Stream, StreamMetadataListener {
     }
 
     private CompletableFuture<Void> close0() {
+        CompletableFuture<Void> forceUploadCf = storage.forceUpload(streamId);
         if (streamManager.isFastCloseSupported()) {
-            CompletableFuture<Void> closeResult = new CompletableFuture<>();
-            storage.forceUpload(streamId).whenComplete((nil, ex) -> {
+            forceUploadCf.whenComplete((nil, ex) -> {
                 if (ex != null) {
                     LOGGER.error("{} background force upload after fast close failed", logIdent, ex);
-                    closeResult.completeExceptionally(FutureUtil.cause(ex));
                 }
             });
-            streamManager.closeStream(streamId, epoch, nextOffset.get())
-                .whenComplete((nil, ex) -> {
-                    if (ex != null) {
-                        closeResult.completeExceptionally(FutureUtil.cause(ex));
-                    } else {
-                        closeResult.complete(null);
-                    }
-                });
-            return closeResult;
+            return streamManager.closeStream(streamId, epoch, nextOffset.get());
         }
-        return storage.forceUpload(streamId)
+        return forceUploadCf
             .thenCompose(nil -> streamManager.closeStream(streamId, epoch));
     }
 

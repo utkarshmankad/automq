@@ -24,6 +24,7 @@ import com.automq.stream.api.{CreateStreamOptions, FetchResult, OpenStreamOption
 import com.automq.stream.s3.context.FetchContext
 import com.google.common.base.Ticker
 import kafka.log._
+import kafka.log.streamaspect.reassignment._
 import kafka.server.KafkaConfig
 import kafka.utils.TestUtils
 import org.apache.kafka.common.compress.Compression
@@ -248,7 +249,7 @@ class ElasticLogTest {
         val sendResult = new CompletableFuture[Void]()
         val prepared = new CountDownLatch(1)
         val captured = new AtomicReference[PartitionHandoff]()
-        val sender = new FastPartitionReassignmentManager.SendOperation {
+        val sender = new TestSendOperation {
             override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] = {
                 captured.set(handoff)
                 assertTrue(client.createdStreams.asScala.exists(_.closeCount.get() == 0))
@@ -287,7 +288,7 @@ class ElasticLogTest {
         val prepared = new CountDownLatch(1)
         val closeThread = new AtomicReference[Thread]()
         val interruptRestored = new AtomicBoolean()
-        val sender = new FastPartitionReassignmentManager.SendOperation {
+        val sender = new TestSendOperation {
             override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] = {
                 prepared.countDown()
                 sendResult
@@ -326,7 +327,7 @@ class ElasticLogTest {
         val failAppendOnce = new AtomicBoolean()
         val client = new CloseTrackingClient(failAppendOnce = failAppendOnce)
         val attempts = new AtomicInteger()
-        val sender = new FastPartitionReassignmentManager.SendOperation {
+        val sender = new TestSendOperation {
             override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] = {
                 attempts.incrementAndGet()
                 CompletableFuture.completedFuture(null)
@@ -352,7 +353,7 @@ class ElasticLogTest {
     def testV6SourceClosesAfterPrepareFailure(): Unit = {
         val client = new CloseTrackingClient
         val attempts = new AtomicInteger()
-        val sender = new FastPartitionReassignmentManager.SendOperation {
+        val sender = new TestSendOperation {
             override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] = {
                 attempts.incrementAndGet()
                 CompletableFuture.failedFuture(new IOException("prepare failed"))
@@ -379,7 +380,7 @@ class ElasticLogTest {
         val failCloseOnce = new AtomicBoolean(true)
         val client = new CloseTrackingClient(failCloseOnce)
         val attempts = new AtomicInteger()
-        val sender = new FastPartitionReassignmentManager.SendOperation {
+        val sender = new TestSendOperation {
             override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] = {
                 attempts.incrementAndGet()
                 CompletableFuture.completedFuture(null)
@@ -449,7 +450,7 @@ class ElasticLogTest {
         val sourceClient = new CloseTrackingClient(blockedPut = Some(blockedPut))
         val cache = new PartitionHandoffCache()
         val prepared = new AtomicReference[PartitionHandoff]()
-        val sender = new FastPartitionReassignmentManager.SendOperation {
+        val sender = new TestSendOperation {
             override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] = {
                 prepared.set(handoff)
                 cache.putAll(List(handoff).asJava)
@@ -505,7 +506,7 @@ class ElasticLogTest {
         val sourceClient = new CloseTrackingClient
         val cache = new PartitionHandoffCache()
         val prepared = new AtomicReference[PartitionHandoff]()
-        val sender = new FastPartitionReassignmentManager.SendOperation {
+        val sender = new TestSendOperation {
             override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] = {
                 prepared.set(handoff)
                 cache.putAll(List(handoff).asJava)
@@ -601,12 +602,12 @@ class ElasticLogTest {
     def testPrepareFallbackMarkersExposeFailureAndTimeoutReasons(): Unit = {
         val appender = LogCaptureAppender.createAndRegister()
         val topicId = Uuid.randomUuid()
-        val failedSender = new FastPartitionReassignmentManager.SendOperation {
+        val failedSender = new TestSendOperation {
             override def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void] =
                 CompletableFuture.failedFuture(new PartitionHandoffSendException(
                     PartitionHandoffSendException.Reason.SEND_FAILURE))
         }
-        val timedOutSender = new FastPartitionReassignmentManager.SendOperation {
+        val timedOutSender = new TestSendOperation {
             override def send(target: Node,
                 handoff: PartitionHandoff): CompletableFuture[Void] =
                 CompletableFuture.failedFuture(new PartitionHandoffSendException(
@@ -1334,12 +1335,31 @@ class ElasticLogTest {
             fastReassignmentManager = fastReassignmentManager(cache = cache))
     }
 
+    private trait TestSendOperation {
+        def send(target: Node, handoff: PartitionHandoff): CompletableFuture[Void]
+    }
+
     private def fastReassignmentManager(
-        sender: FastPartitionReassignmentManager.SendOperation = null,
+        sender: TestSendOperation = null,
         cache: PartitionHandoffCache = new PartitionHandoffCache()
     ): FastPartitionReassignmentManager =
-        FastPartitionReassignmentManager.create(sender, cache,
-            (_, _) => new Node(2, "target", 9092), () => ())
+        new FastPartitionReassignmentManager {
+            override def send(handoff: PartitionHandoff): CompletableFuture[Void] =
+                if (sender == null)
+                    CompletableFuture.failedFuture(new PartitionHandoffSendException(
+                        PartitionHandoffSendException.Reason.NOT_ATTEMPTED))
+                else
+                    sender.send(new Node(2, "target", 9092), handoff)
+
+            override def receive(handoffs: java.util.Collection[PartitionHandoff]): Unit =
+                cache.putAll(handoffs)
+
+            override def take(key: PartitionHandoff.Key): Optional[PartitionHandoff] =
+                cache.take(key)
+
+            override def close(): Unit =
+                cache.clear()
+        }
 
     private def registerMetaStream(client: MemoryClient,
         partition: TopicPartition,

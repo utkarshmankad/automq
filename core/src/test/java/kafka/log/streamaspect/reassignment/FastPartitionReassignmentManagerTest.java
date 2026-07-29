@@ -16,8 +16,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package kafka.log.streamaspect;
+package kafka.log.streamaspect.reassignment;
 
+import kafka.log.streamaspect.MetaKeyValue;
 import kafka.server.MetadataCache;
 
 import org.apache.kafka.common.Node;
@@ -35,8 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -122,19 +122,19 @@ public class FastPartitionReassignmentManagerTest {
         assertEquals(1, attempts.get());
     }
 
-    /** Given broker lifecycle cleanup runs, staged hints are discarded and the owned scheduler stops. */
+    /** Given broker lifecycle cleanup runs, staged hints are discarded and the owned resource is closed. */
     @Test
-    public void testCloseDiscardsCacheAndSchedulerResources() {
-        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    public void testCloseDiscardsCacheAndOwnedResources() {
+        AtomicBoolean resourceClosed = new AtomicBoolean();
         FastPartitionReassignmentManager manager = FastPartitionReassignmentManager.create(
             (target, value) -> CompletableFuture.completedFuture(null), new PartitionHandoffCache(),
-            (topicId, partitionId) -> null, scheduler::shutdownNow);
+            (topicId, partitionId) -> null, () -> resourceClosed.set(true));
         PartitionHandoff handoff = handoff(0, 10);
         manager.receive(List.of(handoff));
 
         manager.close();
 
-        assertTrue(scheduler.isShutdown());
+        assertTrue(resourceClosed.get());
         assertTrue(manager.take(handoff.key()).isEmpty());
         manager.receive(List.of(handoff));
         assertTrue(manager.take(handoff.key()).isEmpty());

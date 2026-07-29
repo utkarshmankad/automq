@@ -19,6 +19,13 @@
 
 package kafka.log.streamaspect;
 
+import kafka.log.streamaspect.reassignment.FastPartitionReassignmentManager;
+import kafka.log.streamaspect.reassignment.MetaStreamHandoff;
+import kafka.log.streamaspect.reassignment.MetaStreamHandoffRecord;
+import kafka.log.streamaspect.reassignment.PartitionHandoff;
+import kafka.log.streamaspect.reassignment.PartitionHandoffCache;
+import kafka.log.streamaspect.reassignment.PartitionHandoffSendException;
+
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.Uuid;
 
@@ -33,9 +40,11 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
@@ -43,6 +52,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -246,10 +256,10 @@ public class MetaStreamTest {
     public void testReassignmentCloseIsMemoizedAtPublicBoundary() {
         CountingCloseStream innerStream = new CountingCloseStream(1L);
         AtomicInteger sendAttempts = new AtomicInteger();
-        FastPartitionReassignmentManager manager = FastPartitionReassignmentManager.create((target, handoff) -> {
+        FastPartitionReassignmentManager manager = manager(new PartitionHandoffCache(), (target, handoff) -> {
             sendAttempts.incrementAndGet();
             return CompletableFuture.completedFuture(null);
-        }, new PartitionHandoffCache(), (topicId, partitionId) -> new Node(2, "target", 9092), () -> { });
+        });
         MetaStream metaStream = new MetaStream(
             innerStream, scheduler, "test", Uuid.ZERO_UUID, 0, manager);
 
@@ -292,20 +302,45 @@ public class MetaStreamTest {
         AtomicReference<PartitionHandoff> sent,
         boolean sendSucceeds
     ) {
-        FastPartitionReassignmentManager manager = FastPartitionReassignmentManager.create((target, handoff) -> {
+        FastPartitionReassignmentManager manager = manager(new PartitionHandoffCache(), (target, handoff) -> {
             sent.set(handoff);
             return sendSucceeds
                 ? CompletableFuture.completedFuture(null)
                 : CompletableFuture.failedFuture(new PartitionHandoffSendException(
                     PartitionHandoffSendException.Reason.SEND_FAILURE));
-        }, new PartitionHandoffCache(), (topicId, partitionId) -> new Node(2, "target", 9092), () -> { });
+        });
         return new MetaStream(innerStream, scheduler, "test", Uuid.randomUuid(), 0, manager);
     }
 
     private FastPartitionReassignmentManager manager(PartitionHandoffCache cache) {
-        return FastPartitionReassignmentManager.create(
-            (target, handoff) -> CompletableFuture.completedFuture(null), cache,
-            (topicId, partitionId) -> null, () -> { });
+        return manager(cache, (target, handoff) -> CompletableFuture.completedFuture(null));
+    }
+
+    private FastPartitionReassignmentManager manager(
+        PartitionHandoffCache cache,
+        BiFunction<Node, PartitionHandoff, CompletableFuture<Void>> sender
+    ) {
+        return new FastPartitionReassignmentManager() {
+            @Override
+            public CompletableFuture<Void> send(PartitionHandoff handoff) {
+                return sender.apply(new Node(2, "target", 9092), handoff);
+            }
+
+            @Override
+            public void receive(Collection<PartitionHandoff> handoffs) {
+                cache.putAll(handoffs);
+            }
+
+            @Override
+            public Optional<PartitionHandoff> take(PartitionHandoff.Key key) {
+                return cache.take(key);
+            }
+
+            @Override
+            public void close() {
+                cache.clear();
+            }
+        };
     }
 
     private static void assertFrozenFailure(Runnable operation) {

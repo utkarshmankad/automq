@@ -16,7 +16,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package kafka.log.streamaspect;
+package kafka.log.streamaspect.reassignment;
 
 import com.automq.stream.utils.Systems;
 import com.google.common.base.Ticker;

@@ -16,7 +16,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package kafka.log.streamaspect;
+package kafka.log.streamaspect.reassignment;
 
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.Uuid;
@@ -29,16 +29,10 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.Delayed;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -49,15 +43,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 public class PartitionHandoffSenderTest {
 
     /**
-     * Given an exactly valid encoded body and an oversized handoff, only the valid handoff is prepared.
+     * Given an exactly valid encoded body and an oversized handoff, only the valid handoff is sent.
      */
     @Test
     public void testExactSizeBoundaryAndOversizedFallback() {
         PartitionHandoff handoff = handoff(0, 32);
         int exactSize = PartitionHandoffSender.encodedRequestBodySize(List.of(handoff));
-        ManualScheduler scheduler = new ManualScheduler();
         CapturingNetwork network = new CapturingNetwork();
-        PartitionHandoffSender exactSender = new PartitionHandoffSender(network, scheduler, exactSize, 100);
+        PartitionHandoffSender exactSender = new PartitionHandoffSender(network, exactSize, 100);
 
         CompletableFuture<Void> exact = exactSender.send(node(1), handoff);
         assertEquals(1, network.requests.size());
@@ -66,7 +59,7 @@ public class PartitionHandoffSenderTest {
 
         CapturingNetwork oversizedNetwork = new CapturingNetwork();
         PartitionHandoffSender oversizedSender = new PartitionHandoffSender(
-            oversizedNetwork, scheduler, exactSize - 1, 100);
+            oversizedNetwork, exactSize - 1, 100);
         CompletableFuture<Void> oversized = oversizedSender.send(node(1), handoff);
 
         assertFailureReason(oversized, PartitionHandoffSendException.Reason.HANDOFF_TOO_LARGE);
@@ -74,14 +67,14 @@ public class PartitionHandoffSenderTest {
     }
 
     /**
-     * Given an oversized handoff, the observable prepare contract reports the stable size reason without sending.
+     * Given an oversized handoff, the observable send contract reports the stable size reason without an RPC.
      */
     @Test
-    public void testOversizedPrepareReportsStableReason() {
+    public void testOversizedSendReportsStableReason() {
         PartitionHandoff handoff = handoff(0, 32);
         CapturingNetwork network = new CapturingNetwork();
         PartitionHandoffSender sender = new PartitionHandoffSender(
-            network, new ManualScheduler(), PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)) - 1, 100);
+            network, PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)) - 1, 100);
 
         assertFailureReason(sender.send(node(1), handoff),
             PartitionHandoffSendException.Reason.HANDOFF_TOO_LARGE);
@@ -89,28 +82,30 @@ public class PartitionHandoffSenderTest {
     }
 
     /**
-     * Given two handoffs for one target within the fixed linger, the sender emits one size-only batch.
+     * Given one request is inflight, handoffs queued behind it are sent together in the next size-bounded batch.
      */
     @Test
-    public void testOneMillisecondLingerBatchesSameTarget() {
-        ManualScheduler scheduler = new ManualScheduler();
+    public void testInflightRequestBatchesQueuedHandoffs() {
         CapturingNetwork network = new CapturingNetwork();
         PartitionHandoff first = handoff(0, 16);
         PartitionHandoff second = handoff(1, 16);
-        int maximumSize = PartitionHandoffSender.encodedRequestBodySize(List.of(first, second));
-        PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, maximumSize + 1, 100);
+        PartitionHandoff third = handoff(2, 16);
+        int maximumSize = PartitionHandoffSender.encodedRequestBodySize(List.of(second, third));
+        PartitionHandoffSender sender = new PartitionHandoffSender(network, maximumSize, 100);
 
         CompletableFuture<Void> firstResult = sender.send(node(1), first);
         CompletableFuture<Void> secondResult = sender.send(node(1), second);
-        assertEquals(0, network.requests.size());
-
-        scheduler.runNext(1, TimeUnit.MILLISECONDS);
-
+        CompletableFuture<Void> thirdResult = sender.send(node(1), third);
         assertEquals(1, network.requests.size());
-        assertEquals(2, network.requests.get(0).data().handoffs().size());
+
         network.succeed(0);
+
+        assertEquals(2, network.requests.size());
+        assertEquals(2, network.requests.get(1).data().handoffs().size());
+        network.succeed(1);
         firstResult.join();
         secondResult.join();
+        thirdResult.join();
     }
 
     /**
@@ -118,21 +113,26 @@ public class PartitionHandoffSenderTest {
      */
     @Test
     public void testEncodedSizeAcrossCompactArrayBoundary() {
-        ManualScheduler scheduler = new ManualScheduler();
         CapturingNetwork network = new CapturingNetwork();
+        PartitionHandoff blocker = handoff(-1, 1);
         List<PartitionHandoff> handoffs = new ArrayList<>();
         for (int partitionId = 0; partitionId < 128; partitionId++) {
             handoffs.add(handoff(partitionId, 1));
         }
         int exactSize = PartitionHandoffSender.encodedRequestBodySize(handoffs);
-        PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, exactSize, 100);
+        PartitionHandoffSender sender = new PartitionHandoffSender(network, exactSize, 100);
+        CompletableFuture<Void> blockerResult = sender.send(node(1), blocker);
         List<CompletableFuture<Void>> results = handoffs.stream()
             .map(handoff -> sender.send(node(1), handoff))
             .toList();
 
         assertEquals(1, network.requests.size());
-        assertEquals(128, network.requests.get(0).data().handoffs().size());
         network.succeed(0);
+
+        blockerResult.join();
+        assertEquals(2, network.requests.size());
+        assertEquals(128, network.requests.get(1).data().handoffs().size());
+        network.succeed(1);
         results.forEach(CompletableFuture::join);
     }
 
@@ -141,12 +141,11 @@ public class PartitionHandoffSenderTest {
      */
     @Test
     public void testSizeSplitKeepsOneInflightPerTarget() {
-        ManualScheduler scheduler = new ManualScheduler();
         CapturingNetwork network = new CapturingNetwork();
         PartitionHandoff first = handoff(0, 16);
         PartitionHandoff second = handoff(1, 16);
         int oneHandoffSize = PartitionHandoffSender.encodedRequestBodySize(List.of(first));
-        PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, oneHandoffSize, 100);
+        PartitionHandoffSender sender = new PartitionHandoffSender(network, oneHandoffSize, 100);
 
         CompletableFuture<Void> firstResult = sender.send(node(1), first);
         CompletableFuture<Void> secondResult = sender.send(node(1), second);
@@ -165,11 +164,10 @@ public class PartitionHandoffSenderTest {
      */
     @Test
     public void testDifferentTargetsProgressIndependently() {
-        ManualScheduler scheduler = new ManualScheduler();
         CapturingNetwork network = new CapturingNetwork();
         PartitionHandoff handoff = handoff(0, 16);
         int exactSize = PartitionHandoffSender.encodedRequestBodySize(List.of(handoff));
-        PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, exactSize, 100);
+        PartitionHandoffSender sender = new PartitionHandoffSender(network, exactSize, 100);
 
         sender.send(node(1), handoff);
         sender.send(node(2), handoff(1, 16));
@@ -182,67 +180,32 @@ public class PartitionHandoffSenderTest {
      */
     @Test
     public void testWholeRequestFailureCompletesEntireBatch() {
-        ManualScheduler scheduler = new ManualScheduler();
         CapturingNetwork network = new CapturingNetwork();
-        PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, 1024, 100);
+        PartitionHandoffSender sender = new PartitionHandoffSender(network, 1024, 100);
 
+        CompletableFuture<Void> blocker = sender.send(node(1), handoff(-1, 16));
         CompletableFuture<Void> first = sender.send(node(1), handoff(0, 16));
         CompletableFuture<Void> second = sender.send(node(1), handoff(1, 16));
-        scheduler.runNext(1, TimeUnit.MILLISECONDS);
-        network.fail(0, Errors.BROKER_NOT_AVAILABLE);
+        network.succeed(0);
+        blocker.join();
+        network.fail(1, Errors.BROKER_NOT_AVAILABLE);
 
         assertFailureReason(first, PartitionHandoffSendException.Reason.SEND_FAILURE);
         assertFailureReason(second, PartitionHandoffSendException.Reason.SEND_FAILURE);
     }
 
-    /**
-     * Given the target response is lost, the independent timeout falls back without an application retry.
-     */
+    /** Given the target response is lost, the RPC timeout falls back without an application retry. */
     @Test
-    public void testResponseLossQuarantinesTargetUntilRequestSettlesWithoutRetry() {
-        ManualScheduler scheduler = new ManualScheduler();
+    public void testResponseLossTimesOutWithoutRetry() {
         CapturingNetwork network = new CapturingNetwork();
-        PartitionHandoff firstHandoff = handoff(0, 16);
-        int exactSize = PartitionHandoffSender.encodedRequestBodySize(List.of(firstHandoff));
-        PartitionHandoffSender sender = new PartitionHandoffSender(network, scheduler, exactSize, 100);
-
-        CompletableFuture<Void> first = sender.send(node(1), firstHandoff);
-        CompletableFuture<Void> second = sender.send(node(1), handoff(1, 16));
-        assertEquals(1, network.requests.size());
-
-        scheduler.runNext(100, TimeUnit.MILLISECONDS);
-
-        assertFailureReason(first, PartitionHandoffSendException.Reason.SEND_TIMEOUT);
-        assertFailureReason(second, PartitionHandoffSendException.Reason.SEND_TIMEOUT);
-        assertEquals(1, network.requests.size());
-
-        CompletableFuture<Void> afterTimeout = sender.send(node(1), handoff(2, 16));
-        assertFailureReason(afterTimeout, PartitionHandoffSendException.Reason.SEND_TIMEOUT);
-        assertEquals(1, network.requests.size());
-
-        network.succeed(0);
-        assertEquals(1, network.requests.size());
-
-        CompletableFuture<Void> afterRequestSettles = sender.send(node(1), handoff(3, 16));
-        assertEquals(2, network.requests.size());
-        network.succeed(1);
-        afterRequestSettles.join();
-    }
-
-    /**
-     * Given a target response remains lost through the deadline, the observable prepare contract reports timeout.
-     */
-    @Test
-    public void testResponseLossReportsPrepareTimeout() {
-        ManualScheduler scheduler = new ManualScheduler();
         PartitionHandoff handoff = handoff(0, 16);
         PartitionHandoffSender sender = new PartitionHandoffSender(
-            new CapturingNetwork(), scheduler, PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)), 100);
+            network, PartitionHandoffSender.encodedRequestBodySize(List.of(handoff)), 10);
 
         CompletableFuture<Void> result = sender.send(node(1), handoff);
-        scheduler.runNext(100, TimeUnit.MILLISECONDS);
 
         assertFailureReason(result, PartitionHandoffSendException.Reason.SEND_TIMEOUT);
+        assertEquals(1, network.requests.size());
     }
 
     private static void assertFailureReason(
@@ -302,75 +265,4 @@ public class PartitionHandoffSenderTest {
         }
     }
 
-    private static final class ManualScheduler extends ScheduledThreadPoolExecutor {
-        private final Queue<ScheduledTask> tasks = new ArrayDeque<>();
-
-        private ManualScheduler() {
-            super(1);
-        }
-
-        @Override
-        public ScheduledFuture<?> schedule(Runnable command, long delay, TimeUnit unit) {
-            ScheduledTask task = new ScheduledTask(command, unit.toNanos(delay));
-            tasks.add(task);
-            return task;
-        }
-
-        private void runNext(long delay, TimeUnit unit) {
-            long expectedDelayNanos = unit.toNanos(delay);
-            ScheduledTask task = tasks.stream()
-                .filter(candidate -> candidate.delayNanos == expectedDelayNanos && !candidate.cancelled)
-                .findFirst()
-                .orElseThrow();
-            tasks.remove(task);
-            task.command.run();
-        }
-    }
-
-    private static final class ScheduledTask implements ScheduledFuture<Object> {
-        private final Runnable command;
-        private final long delayNanos;
-        private boolean cancelled;
-
-        private ScheduledTask(Runnable command, long delayNanos) {
-            this.command = command;
-            this.delayNanos = delayNanos;
-        }
-
-        @Override
-        public long getDelay(TimeUnit unit) {
-            return unit.convert(delayNanos, TimeUnit.NANOSECONDS);
-        }
-
-        @Override
-        public int compareTo(Delayed other) {
-            return Long.compare(delayNanos, other.getDelay(TimeUnit.NANOSECONDS));
-        }
-
-        @Override
-        public boolean cancel(boolean mayInterruptIfRunning) {
-            cancelled = true;
-            return true;
-        }
-
-        @Override
-        public boolean isCancelled() {
-            return cancelled;
-        }
-
-        @Override
-        public boolean isDone() {
-            return cancelled;
-        }
-
-        @Override
-        public Object get() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public Object get(long timeout, TimeUnit unit) {
-            throw new UnsupportedOperationException();
-        }
-    }
 }

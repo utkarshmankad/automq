@@ -16,9 +16,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package kafka.log.streamaspect;
+package kafka.log.streamaspect.reassignment;
 
-import kafka.automq.zerozone.AsyncSender;
+import kafka.automq.utils.AsyncSender;
 import kafka.server.KafkaConfig;
 import kafka.server.MetadataCache;
 
@@ -28,15 +28,12 @@ import org.apache.kafka.common.message.UpdateMetadataRequestData.UpdateMetadataP
 import org.apache.kafka.common.metrics.Metrics;
 import org.apache.kafka.common.network.ListenerName;
 import org.apache.kafka.common.utils.LogContext;
-import org.apache.kafka.common.utils.ThreadUtils;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.metadata.BrokerRegistration;
 
 import java.util.Collection;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import scala.Option;
@@ -45,7 +42,7 @@ import scala.Option;
  * Owns all process-local fast partition reassignment resources for one broker lifecycle.
  *
  * <p>The manager is the only broker runtime boundary for sending, receiving, and destructively consuming handoff
- * hints. It also owns the sender's network and scheduler resources and discards all ephemeral target state on close.
+ * hints. It also owns the sender's network resources and discards all ephemeral target state on close.
  * Handoffs remain optional performance hints; every unsuccessful send or take requires metadata-stream fallback by
  * {@link MetaStream}.
  */
@@ -73,14 +70,13 @@ public abstract class FastPartitionReassignmentManager implements AutoCloseable 
         }
         AsyncSender networkSender = new AsyncSender.BrokersAsyncSender(
             config, metrics, "partition_handoff", Time.SYSTEM,
-            "AUTOMQ_PARTITION_HANDOFF", new LogContext());
-        ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(
-            ThreadUtils.createThreadFactory("partition-handoff-scheduler", true));
-        PartitionHandoffSender handoffSender = new PartitionHandoffSender(networkSender, scheduler);
+            "AUTOMQ_PARTITION_HANDOFF", new LogContext(), PartitionHandoffSender.DEFAULT_TIMEOUT_MS);
+        PartitionHandoffSender handoffSender = new PartitionHandoffSender(networkSender);
         instance = create(
-            handoffSender::send, new PartitionHandoffCache(), networkSender, scheduler,
+            handoffSender::send, new PartitionHandoffCache(),
             (topicId, partitionId) -> resolveTarget(
-                metadataCache, config.interBrokerListenerName(), config.nodeId(), topicId, partitionId));
+                metadataCache, config.interBrokerListenerName(), config.nodeId(), topicId, partitionId),
+            networkSender::close);
     }
 
     /** Returns the production singleton, or the inert manager before initialization and after shutdown. */
@@ -122,19 +118,6 @@ public abstract class FastPartitionReassignmentManager implements AutoCloseable 
     /** Clears staged hints and closes lifecycle-owned sender resources once. */
     @Override
     public abstract void close();
-
-    static FastPartitionReassignmentManager create(
-        SendOperation sendOperation,
-        PartitionHandoffCache cache,
-        AsyncSender networkSender,
-        ScheduledExecutorService scheduler,
-        TargetResolver targetResolver
-    ) {
-        return new Enabled(sendOperation, cache, targetResolver, () -> {
-            networkSender.close();
-            scheduler.shutdownNow();
-        });
-    }
 
     static FastPartitionReassignmentManager create(
         SendOperation sendOperation,

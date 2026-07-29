@@ -17,7 +17,7 @@
  * limitations under the License.
  */
 
-package kafka.log.streamaspect;
+package kafka.log.streamaspect.reassignment;
 
 import java.nio.ByteBuffer;
 
@@ -38,7 +38,10 @@ public final class MetaStreamHandoffRecord {
      */
     public MetaStreamHandoffRecord(long baseOffset, ByteBuffer encodedMetaKeyValue) {
         this.baseOffset = baseOffset;
-        this.encodedMetaKeyValue = MetaStream.copy(encodedMetaKeyValue).asReadOnlyBuffer();
+        ByteBuffer source = encodedMetaKeyValue.duplicate();
+        ByteBuffer copy = ByteBuffer.allocate(source.remaining());
+        copy.put(source).flip();
+        this.encodedMetaKeyValue = copy.asReadOnlyBuffer();
     }
 
     /**

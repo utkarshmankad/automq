@@ -19,6 +19,12 @@
 
 package kafka.log.streamaspect;
 
+import kafka.log.streamaspect.reassignment.FastPartitionReassignmentManager;
+import kafka.log.streamaspect.reassignment.MetaStreamHandoff;
+import kafka.log.streamaspect.reassignment.MetaStreamHandoffRecord;
+import kafka.log.streamaspect.reassignment.PartitionHandoff;
+import kafka.log.streamaspect.reassignment.PartitionHandoffSendException;
+
 import org.apache.kafka.common.Uuid;
 
 import com.automq.stream.DefaultRecordBatch;
@@ -40,6 +46,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -243,101 +250,8 @@ public class MetaStream implements Stream {
         return closeFuture;
     }
 
-    private CompletableFuture<Void> closeWithoutHandoff() {
-        return freezeMutations().handle((nil, exception) -> {
-            if (exception != null) {
-                LOGGER.warn("{} failed to drain MetaStream mutations during close; continuing without handoff",
-                    logIdent, exception);
-            }
-            return null;
-        }).thenCompose(nil -> closeAfterFallback());
-    }
-
-    private CompletableFuture<Void> closeWithHandoff() {
-        return freezeAndSend().handle((correlation, exception) -> exception == null
-            ? closeAfterHandoff(correlation)
-            : closeAfterFallback()).thenCompose(future -> future);
-    }
-
-    private CompletableFuture<Void> closeAfterHandoff(PartitionHandoff.Key correlation) {
-        return innerStream.close().thenRun(() -> {
-            fenced = true;
-            LOGGER.info(
-                "FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result=success reason=none",
-                correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset());
-        });
-    }
-
-    private CompletableFuture<Void> closeAfterFallback() {
-        return forceCompactionForFallback().thenCompose(nil -> innerStream.close()).thenRun(() -> fenced = true);
-    }
-
-    private CompletableFuture<PartitionHandoff.Key> freezeAndSend() {
-        return freeze().whenComplete((handoff, exception) -> {
-            if (exception != null) {
-                LOGGER.warn("{} failed to freeze MetaStream handoff; continuing with fallback close",
-                    logIdent, exception);
-            }
-        }).thenCompose(handoff -> {
-            PartitionHandoff partitionHandoff = new PartitionHandoff(
-                topicId, partitionId, handoff);
-            return fastReassignmentManager.send(partitionHandoff)
-                .whenComplete((nil, exception) -> {
-                    if (exception == null) {
-                        LOGGER.info(
-                            "FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} "
-                                + "result=success reason=none",
-                            partitionHandoff.key().topicId(), partitionHandoff.key().partitionId(),
-                            partitionHandoff.key().metaStreamHandoffEndOffset());
-                    } else {
-                        PartitionHandoffSendException failure = PartitionHandoffSendException.from(exception);
-                        if (failure.reason() != PartitionHandoffSendException.Reason.NOT_ATTEMPTED) {
-                            LOGGER.info(
-                                "FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} "
-                                    + "result=fallback reason={}",
-                                partitionHandoff.key().topicId(), partitionHandoff.key().partitionId(),
-                                partitionHandoff.key().metaStreamHandoffEndOffset(), failure.reason().logValue());
-                        }
-                    }
-                }).thenApply(nil -> partitionHandoff.key());
-        });
-    }
-
-    private CompletableFuture<Void> forceCompactionForFallback() {
-        return doCompaction(true).exceptionally(exception -> {
-            LOGGER.warn("{} failed to force compact MetaStream during fallback close; continuing inner close",
-                logIdent, exception);
-            return null;
-        });
-    }
-
     public boolean isFenced() {
         return fenced || state != State.OPEN;
-    }
-
-    /**
-     * Permanently rejects new mutations, drains mutations already admitted, and captures one immutable handoff.
-     * A failed freeze remains terminal and the MetaStream never becomes writable again.
-     *
-     * @return the handoff containing the latest record for each key and the matching exclusive end offset
-     */
-    synchronized CompletableFuture<MetaStreamHandoff> freeze() {
-        return freezeMutations().thenApply(nil -> captureFrozenHandoff());
-    }
-
-    private synchronized CompletableFuture<Void> freezeMutations() {
-        state = State.FREEZING;
-        if (compactionFuture != null) {
-            compactionFuture.cancel(false);
-            compactionFuture = null;
-        }
-        CompletableFuture<Void> drainFuture = CompletableFuture.allOf(
-            inflightMutations.toArray(new CompletableFuture<?>[0]));
-        return drainFuture.whenComplete((nil, exception) -> {
-            synchronized (this) {
-                state = State.FROZEN;
-            }
-        });
     }
 
     @Override
@@ -495,28 +409,27 @@ public class MetaStream implements Stream {
             return;
         }
         // trigger after 10s to avoid compacting too quick
-        compactionFuture = scheduler.schedule(this::runScheduledCompaction, 10, TimeUnit.SECONDS);
-    }
-
-    private void runScheduledCompaction() {
-        CompletableFuture<Void> compaction;
-        synchronized (this) {
-            if (state != State.OPEN) {
-                compactionFuture = null;
-                return;
-            }
-            compaction = trackMutation(doCompaction(false));
-        }
-        compaction.whenComplete((nil, exception) -> {
+        compactionFuture = scheduler.schedule(() -> {
+            CompletableFuture<Void> compaction;
             synchronized (this) {
-                compactionFuture = null;
+                if (state != State.OPEN) {
+                    compactionFuture = null;
+                    return;
+                }
+                compaction = trackMutation(doCompaction(false));
             }
-            if (exception != null) {
-                LOGGER.error("{} MetaStream compaction failed", logIdent, exception);
-            }
-        });
+            compaction.whenComplete((nil, exception) -> {
+                synchronized (this) {
+                    compactionFuture = null;
+                }
+                if (exception != null) {
+                    LOGGER.error("{} MetaStream compaction failed", logIdent, exception);
+                }
+            });
+        }, 10, TimeUnit.SECONDS);
     }
 
+    @SuppressWarnings("checkstyle:NPathComplexity")
     private synchronized CompletableFuture<Void> doCompaction(boolean force) {
         if (!replayDone) {
             return CompletableFuture.completedFuture(null);
@@ -531,7 +444,20 @@ public class MetaStream implements Stream {
         if (!force && hollowRate < COMPACTION_HOLLOW_RATE) {
             return CompletableFuture.completedFuture(null);
         }
-        List<Map.Entry<String, MetadataValue>> overwrite = compactionOverwrite(force);
+        MetadataValue last = null;
+        for (MetadataValue value : metaCache.values()) {
+            if (last == null || value.offset > last.offset) {
+                last = value;
+            }
+        }
+        List<Map.Entry<String, MetadataValue>> overwrite = new LinkedList<>();
+        for (Map.Entry<String, MetadataValue> entry : metaCache.entrySet()) {
+            MetadataValue value = entry.getValue();
+            if (value == last || (!force && last.timestamp - value.timestamp < COMPACTION_THRESHOLD_MS)) {
+                continue;
+            }
+            overwrite.add(entry);
+        }
         if (overwrite.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
@@ -545,31 +471,6 @@ public class MetaStream implements Stream {
                 ? innerStream.trim(minOffset.getAsLong())
                 : CompletableFuture.completedFuture(null);
         });
-    }
-
-    private List<Map.Entry<String, MetadataValue>> compactionOverwrite(boolean force) {
-        Optional<MetadataValue> last = metaCache.values().stream()
-            .max(Comparator.comparingLong(value -> value.offset));
-        if (last.isEmpty()) {
-            return Collections.emptyList();
-        }
-        return metaCache.entrySet().stream()
-            .filter(entry -> shouldOverwrite(entry.getValue(), last.get(), force))
-            .toList();
-    }
-
-    private boolean shouldOverwrite(MetadataValue value, MetadataValue last, boolean force) {
-        return value != last && (force || last.timestamp - value.timestamp >= COMPACTION_THRESHOLD_MS);
-    }
-
-    private synchronized MetaStreamHandoff captureFrozenHandoff() {
-        List<MetaStreamHandoffRecord> records = metaCache.entrySet().stream()
-            .sorted(Comparator.comparingLong(entry -> entry.getValue().offset))
-            .map(entry -> new MetaStreamHandoffRecord(entry.getValue().offset,
-                MetaKeyValue.encode(MetaKeyValue.of(entry.getKey(), entry.getValue().value()))))
-            .toList();
-        MetaStreamHandoff handoff = new MetaStreamHandoff(nextOffset(), records);
-        return handoff;
     }
 
     private synchronized <T> CompletableFuture<T> trackMutation(CompletableFuture<T> mutation) {
@@ -591,6 +492,108 @@ public class MetaStream implements Stream {
     private <T> CompletableFuture<T> frozenMutation(String mutation) {
         return CompletableFuture.failedFuture(
             new IllegalStateException("MetaStream is frozen; cannot " + mutation));
+    }
+
+    private CompletableFuture<Void> closeWithoutHandoff() {
+        return freezeMutations().handle((nil, exception) -> {
+            if (exception != null) {
+                LOGGER.warn("{} failed to drain MetaStream mutations during close; continuing without handoff",
+                    logIdent, exception);
+            }
+            return null;
+        }).thenCompose(nil -> closeAfterFallback());
+    }
+
+    private CompletableFuture<Void> closeWithHandoff() {
+        return freezeAndSend().handle((correlation, exception) -> exception == null
+            ? closeAfterHandoff(correlation)
+            : closeAfterFallback()).thenCompose(future -> future);
+    }
+
+    private CompletableFuture<PartitionHandoff.Key> freezeAndSend() {
+        return freeze().whenComplete((handoff, exception) -> {
+            if (exception != null) {
+                LOGGER.warn("{} failed to freeze MetaStream handoff; continuing with fallback close",
+                    logIdent, exception);
+            }
+        }).thenCompose(handoff -> {
+            PartitionHandoff partitionHandoff = new PartitionHandoff(
+                topicId, partitionId, handoff);
+            return fastReassignmentManager.send(partitionHandoff)
+                .whenComplete((nil, exception) -> {
+                    if (exception == null) {
+                        LOGGER.info(
+                            "FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} "
+                                + "result=success reason=none",
+                            partitionHandoff.key().topicId(), partitionHandoff.key().partitionId(),
+                            partitionHandoff.key().metaStreamHandoffEndOffset());
+                    } else {
+                        PartitionHandoffSendException failure = PartitionHandoffSendException.from(exception);
+                        if (failure.reason() != PartitionHandoffSendException.Reason.NOT_ATTEMPTED) {
+                            LOGGER.info(
+                                "FAST_REASSIGNMENT_PREPARE topicId={} partitionId={} handoffEndOffset={} "
+                                    + "result=fallback reason={}",
+                                partitionHandoff.key().topicId(), partitionHandoff.key().partitionId(),
+                                partitionHandoff.key().metaStreamHandoffEndOffset(), failure.reason().logValue());
+                        }
+                    }
+                }).thenApply(nil -> partitionHandoff.key());
+        });
+    }
+
+    /**
+     * Permanently rejects new mutations, drains mutations already admitted, and captures one immutable handoff.
+     * A failed freeze remains terminal and the MetaStream never becomes writable again.
+     *
+     * @return the handoff containing the latest record for each key and the matching exclusive end offset
+     */
+    synchronized CompletableFuture<MetaStreamHandoff> freeze() {
+        return freezeMutations().thenApply(nil -> captureFrozenHandoff());
+    }
+
+    private synchronized CompletableFuture<Void> freezeMutations() {
+        state = State.FREEZING;
+        if (compactionFuture != null) {
+            compactionFuture.cancel(false);
+            compactionFuture = null;
+        }
+        CompletableFuture<Void> drainFuture = CompletableFuture.allOf(
+            inflightMutations.toArray(new CompletableFuture<?>[0]));
+        return drainFuture.whenComplete((nil, exception) -> {
+            synchronized (this) {
+                state = State.FROZEN;
+            }
+        });
+    }
+
+    private synchronized MetaStreamHandoff captureFrozenHandoff() {
+        List<MetaStreamHandoffRecord> records = metaCache.entrySet().stream()
+            .sorted(Comparator.comparingLong(entry -> entry.getValue().offset))
+            .map(entry -> new MetaStreamHandoffRecord(entry.getValue().offset,
+                MetaKeyValue.encode(MetaKeyValue.of(entry.getKey(), entry.getValue().value()))))
+            .toList();
+        return new MetaStreamHandoff(nextOffset(), records);
+    }
+
+    private CompletableFuture<Void> closeAfterHandoff(PartitionHandoff.Key correlation) {
+        return innerStream.close().thenRun(() -> {
+            fenced = true;
+            LOGGER.info(
+                "FAST_REASSIGNMENT_CLOSE topicId={} partitionId={} handoffEndOffset={} result=success reason=none",
+                correlation.topicId(), correlation.partitionId(), correlation.metaStreamHandoffEndOffset());
+        });
+    }
+
+    private CompletableFuture<Void> closeAfterFallback() {
+        return forceCompactionForFallback().thenCompose(nil -> innerStream.close()).thenRun(() -> fenced = true);
+    }
+
+    private CompletableFuture<Void> forceCompactionForFallback() {
+        return doCompaction(true).exceptionally(exception -> {
+            LOGGER.warn("{} failed to force compact MetaStream during fallback close; continuing inner close",
+                logIdent, exception);
+            return null;
+        });
     }
 
     static ByteBuffer copy(ByteBuffer source) {

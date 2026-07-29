@@ -2,7 +2,7 @@ package unit.kafka.server.streamaspect
 
 import com.google.common.util.concurrent.MoreExecutors
 import kafka.network.RequestChannel
-import kafka.log.streamaspect.PartitionHandoff
+import kafka.log.streamaspect.reassignment.PartitionHandoff
 import kafka.server._
 import kafka.server.metadata.{ConfigRepository, KRaftMetadataCache, MockConfigRepository, ZkMetadataCache}
 import kafka.server.streamaspect.extension.{BrokerExtensionHandleDispatcher, BrokerExtensionContext}
