@@ -126,6 +126,33 @@ import static com.automq.stream.s3.metadata.ObjectUtils.NOOP_OBJECT_ID;
  */
 @SuppressWarnings({"all", "this-escape"})
 public class StreamControlManager {
+    /*
+     * Offset and ownership model
+     *
+     * Persisted state:
+     * - StreamRuntimeMetadata.startOffset is the visible lower bound and advances through trim.
+     * - StreamRuntimeMetadata.endOffset is the logical end. It is the next current-owner commit
+     *   start and the next owner append start; it does not imply ObjectStorage durability.
+     * - RangeMetadata defines a node's ownership interval. The end of a closed range is its fixed
+     *   handoff boundary, while an opened range may temporarily lag the stream logical end.
+     * - NodeWALUncommittedOffset is a node-scoped historical WAL responsibility. Its raw start
+     *   advances through historical object commits, and its fixed end is the sealed range end.
+     *
+     * Derived state:
+     * - effectiveHistoricalStart = max(stream.startOffset, entry.startOffset).
+     * - An entry is active exactly when effectiveHistoricalStart < entry.endOffset.
+     * - Object metadata ranges, rather than any offset above, determine ObjectStorage read coverage.
+     *
+     * State transitions:
+     * - A current-owner commit advances stream.endOffset.
+     * - A historical commit advances or removes only that node's uncommitted entry.
+     * - A fast close seals the current range, advances the logical end, and records any historical
+     *   WAL interval between the pre-close logical end and the broker's close end offset.
+     * - Trim advances the visible start without scanning raw node entries; their effective starts
+     *   change lazily through the formula above.
+     * - getOpeningStreams returns stream.endOffset for a current owner and the effective historical
+     *   start for a node recovering an old ownership range.
+     */
     private static final Logger LOGGER = LoggerFactory.getLogger(StreamControlManager.class);
     private static final Metrics.LongGaugeBundle STREAM_SET_OBJECT_NUM = Metrics.instance()
         .longGauge("kafka_stream_stream_set_object_num", "The total number of stream set objects", "");
@@ -520,6 +547,12 @@ public class StreamControlManager {
                 .setStartOffset(streamMetadata.startOffset())
                 .setStreamState(StreamState.CLOSED.toByte()),
                 featureControlManager.autoMQVersion().streamRecordVersion()));
+        /*
+         * A valid fast-close end offset is the broker's local append tail after writes are frozen.
+         * Atomically seal the current ownership range at that boundary. RangeRecord replay advances
+         * the stream logical end, while the node entry preserves responsibility for the part not
+         * covered by object commits before close.
+         */
         RangeMetadata range = streamMetadata.currentRangeMetadata();
         if (closeEndOffset >= 0 && range.endOffset() != closeEndOffset) {
             records.add(new ApiMessageAndVersion(new RangeRecord()
@@ -589,6 +622,12 @@ public class StreamControlManager {
             // regard it as a redundant trim operation, just return success
             return ControllerResult.of(Collections.emptyList(), resp);
         }
+        /*
+         * Trim advances the visible lower bound and keeps the logical end and current range end at
+         * or above it. Raw NodeWALUncommittedOffset entries are intentionally not rewritten here.
+         * Commit, open, and recovery paths apply trim lazily with
+         * max(stream.startOffset, entry.startOffset).
+         */
         // now the request is valid
         // update the stream metadata start offset
         List<ApiMessageAndVersion> records = new ArrayList<>();
@@ -904,6 +943,13 @@ public class StreamControlManager {
     private StreamCommitUpdates classifyStreamCommit(
         List<ObjectStreamRange> streamRanges, List<StreamObject> streamObjects, int nodeId
     ) {
+        /*
+         * Classify each non-compaction range before emitting any metadata records. A range with an
+         * active entry belongs to the historical lane and advances only that node's raw entry. A
+         * range without one must belong to the current owner and advance the stream logical end.
+         * Both lanes accept a single trim-crossing range because the raw commit start may precede
+         * the current visible stream start.
+         */
         List<StreamOffsetRange> ranges = Stream.concat(
                 streamRanges.stream().map(range -> new StreamOffsetRange(
                     range.streamId(), range.startOffset(), range.endOffset())),
@@ -1411,6 +1457,12 @@ public class StreamControlManager {
         if (nodeMetadata == null) {
             return Errors.NONE;
         }
+        /*
+         * Historical entries make a closed old ownership range recoverable by its former node.
+         * For these response items, StreamMetadata.endOffset is the WAL recovery/next commit start,
+         * not the stream logical end. The raw entry may lag a trim, so derive that start from both
+         * pieces of state and require one uniquely matching sealed ownership range.
+         */
         Set<Long> returnedStreamIds = streamStatusList.stream()
             .map(StreamMetadata::streamId)
             .collect(Collectors.toSet());

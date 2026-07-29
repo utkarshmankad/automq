@@ -185,24 +185,15 @@ public class S3StreamsMetadataImageTest {
     }
 
     /**
-     * Given trim and range records in arbitrary order, verify image replay and snapshot preserve
-     * the greatest logical end.
+     * Given stream and range records, verify image replay and snapshot preserve the logical end.
      */
     @Test
-    public void testLogicalEndReplayAndSnapshotAreMonotonic() {
+    public void testLogicalEndReplayAndSnapshot() {
         S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
         delta.replay(new S3StreamRecord().setStreamId(STREAM0).setRangeIndex(0).setStartOffset(100L));
         delta.replay(new RangeRecord().setStreamId(STREAM0).setRangeIndex(0)
             .setStartOffset(100L).setEndOffset(150L).setNodeId(BROKER0));
         S3StreamsMetadataImage image = delta.apply();
-        assertEquals(150L, image.streamEndOffsets().get(STREAM0));
-
-        delta = new S3StreamsMetadataDelta(image);
-        delta.replay(new S3StreamRecord().setStreamId(STREAM0).setRangeIndex(0).setStartOffset(80L));
-        delta.replay(new RangeRecord().setStreamId(STREAM0).setRangeIndex(0)
-            .setStartOffset(80L).setEndOffset(120L).setNodeId(BROKER0));
-        image = delta.apply();
-        assertEquals(100L, image.getStreamMetadata(STREAM0).getStartOffset());
         assertEquals(150L, image.streamEndOffsets().get(STREAM0));
 
         RecordListWriter writer = new RecordListWriter();
@@ -260,11 +251,11 @@ public class S3StreamsMetadataImageTest {
     }
 
     /**
-     * Given active, trimmed, and inactive entries, verify snapshot output canonicalizes active
-     * starts, omits inactive entries, and splits records at 10,000 entries.
+     * Given raw responsibility entries, verify snapshot preserves them and splits records at
+     * 10,000 entries.
      */
     @Test
-    public void testNodeWALUncommittedOffsetSnapshotCanonicalizationAndChunking() {
+    public void testNodeWALUncommittedOffsetSnapshotRoundTripAndChunking() {
         S3StreamsMetadataDelta delta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
         delta.replay(new NodeWALMetadataRecord().setNodeId(BROKER0));
         for (long streamId = 0; streamId < 10_002; streamId++) {
@@ -289,25 +280,25 @@ public class S3StreamsMetadataImageTest {
             .filter(NodeWALUncommittedOffsetsRecord.class::isInstance)
             .map(NodeWALUncommittedOffsetsRecord.class::cast)
             .collect(Collectors.toList());
-        assertEquals(List.of(10_000, 1), records.stream().map(record -> record.entries().size())
+        assertEquals(List.of(10_000, 3), records.stream().map(record -> record.entries().size())
             .collect(Collectors.toList()));
-        NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset canonical = records.stream()
+        NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset raw = records.stream()
             .flatMap(record -> record.entries().stream())
             .filter(entry -> entry.streamId() == STREAM0)
             .findFirst().orElseThrow();
-        assertEquals(100L, canonical.startOffset());
+        assertEquals(0L, raw.startOffset());
         assertTrue(records.stream().flatMap(record -> record.entries().stream())
-            .noneMatch(entry -> entry.streamId() == STREAM1));
+            .anyMatch(entry -> entry.streamId() == STREAM1));
         assertTrue(records.stream().flatMap(record -> record.entries().stream())
-            .noneMatch(entry -> entry.streamId() == 20_000L));
+            .anyMatch(entry -> entry.streamId() == 20_000L));
 
         S3StreamsMetadataDelta snapshotDelta = new S3StreamsMetadataDelta(S3StreamsMetadataImage.EMPTY);
         RecordTestUtils.replayAll(snapshotDelta, writer.records());
         Map<Long, NodeWALUncommittedOffset> snapshotOffsets = snapshotDelta.apply()
             .nodeWALUncommittedOffsets(BROKER0);
-        assertEquals(10_001, snapshotOffsets.size());
-        assertEquals(new NodeWALUncommittedOffset(STREAM0, 100L, 200L), snapshotOffsets.get(STREAM0));
-        assertFalse(snapshotOffsets.containsKey(STREAM1));
+        assertEquals(10_003, snapshotOffsets.size());
+        assertEquals(new NodeWALUncommittedOffset(STREAM0, 0L, 200L), snapshotOffsets.get(STREAM0));
+        assertEquals(new NodeWALUncommittedOffset(STREAM1, 0L, 50L), snapshotOffsets.get(STREAM1));
     }
 
     /**

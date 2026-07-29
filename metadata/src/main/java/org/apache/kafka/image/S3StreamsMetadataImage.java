@@ -161,14 +161,7 @@ public final class S3StreamsMetadataImage extends AbstractReferenceCounted {
     ) {
         List<NodeWALUncommittedOffset> entries = offsets.stream()
             .sorted(Comparator.comparingLong(NodeWALUncommittedOffset::streamId))
-            .filter(entry -> getStreamMetadata(entry.streamId()) != null)
-            .map(entry -> {
-                S3StreamMetadataImage stream = getStreamMetadata(entry.streamId());
-                long startOffset = Math.max(stream.getStartOffset(), entry.startOffset());
-                return new NodeWALUncommittedOffset(entry.streamId(), startOffset, entry.endOffset());
-            })
-            .filter(entry -> entry.startOffset() < entry.endOffset())
-            .collect(Collectors.toList());
+            .toList();
         NodeWALUncommittedOffsetsRecords.create(nodeId, entries).forEach(writer::write);
     }
 

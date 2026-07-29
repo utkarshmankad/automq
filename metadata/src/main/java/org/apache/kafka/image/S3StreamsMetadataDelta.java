@@ -60,7 +60,7 @@ public final class S3StreamsMetadataDelta {
     private final Map<Integer, NodeS3WALMetadataDelta> changedNodes = new HashMap<>();
     private final Map<NodeWALUncommittedOffsetKey, NodeWALUncommittedOffset> changedUncommittedOffsets =
         new HashMap<>();
-    private final Set<NodeWALUncommittedOffsetKey> removedUncommittedOffsets = new HashSet<>();
+    private boolean snapshotReplay = false;
 
     private final Set<Long> newStreams = new HashSet<>();
     private final Set<Long> deletedStreams = new HashSet<>();
@@ -103,19 +103,11 @@ public final class S3StreamsMetadataDelta {
      * Replay a chunk of node WAL responsibility entry upserts and tombstones.
      */
     public void replay(NodeWALUncommittedOffsetsRecord record) {
-        getOrCreateNodeStreamMetadataDelta(record.nodeId());
         for (NodeWALUncommittedOffsetsRecord.NodeWALUncommittedOffset entry : record.entries()) {
             NodeWALUncommittedOffsetKey key = new NodeWALUncommittedOffsetKey(record.nodeId(), entry.streamId());
-            if (entry.startOffset() < entry.endOffset()) {
-                changedUncommittedOffsets.put(key, new NodeWALUncommittedOffset(
-                    entry.streamId(), entry.startOffset(), entry.endOffset()));
-                removedUncommittedOffsets.remove(key);
-            } else if (entry.startOffset() == entry.endOffset()) {
-                changedUncommittedOffsets.remove(key);
-                removedUncommittedOffsets.add(key);
-            }
+            changedUncommittedOffsets.put(key, new NodeWALUncommittedOffset(
+                entry.streamId(), entry.startOffset(), entry.endOffset()));
         }
-        deletedNodes.remove(record.nodeId());
     }
 
     public void replay(RemoveNodeWALMetadataRecord record) {
@@ -170,6 +162,7 @@ public final class S3StreamsMetadataDelta {
     }
 
     public void finishSnapshot() {
+        snapshotReplay = true;
         for (S3StreamMetadataImage stream : image.streamMetadataList()) {
             long streamId = stream.getStreamId();
             S3StreamMetadataDelta delta = changedStreams.get(streamId);
@@ -187,11 +180,6 @@ public final class S3StreamsMetadataDelta {
                 delta.finishSnapshot();
             }
         }
-        image.uncommittedOffsets().keySet().forEach(key -> {
-            if (!changedUncommittedOffsets.containsKey(key)) {
-                removedUncommittedOffsets.add(key);
-            }
-        });
         for (Long streamId : image.streamEndOffsets().keySet()) {
             if (!changedStreamEndOffsets.containsKey(streamId)) {
                 // Null marks an end-offset deletion during snapshot finalization.
@@ -283,8 +271,22 @@ public final class S3StreamsMetadataDelta {
             // remove the deleted nodes
             deletedNodes.forEach(newNodeMetadataMap::remove);
 
-            changedUncommittedOffsets.forEach(newUncommittedOffsets::put);
-            removedUncommittedOffsets.forEach(newUncommittedOffsets::remove);
+            if (snapshotReplay) {
+                List<NodeWALUncommittedOffsetKey> absentSnapshotOffsets = new ArrayList<>();
+                newUncommittedOffsets.keySet().forEach(key -> {
+                    if (!changedUncommittedOffsets.containsKey(key)) {
+                        absentSnapshotOffsets.add(key);
+                    }
+                });
+                absentSnapshotOffsets.forEach(newUncommittedOffsets::remove);
+            }
+            changedUncommittedOffsets.forEach((key, offset) -> {
+                if (offset.startOffset() < offset.endOffset()) {
+                    newUncommittedOffsets.put(key, offset);
+                } else if (offset.startOffset() == offset.endOffset()) {
+                    newUncommittedOffsets.remove(key);
+                }
+            });
             if (!deletedNodes.isEmpty()) {
                 List<NodeWALUncommittedOffsetKey> deletedNodeOffsets = new ArrayList<>();
                 newUncommittedOffsets.keySet().forEach(key -> {

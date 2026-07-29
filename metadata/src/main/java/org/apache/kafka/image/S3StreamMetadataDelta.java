@@ -67,7 +67,7 @@ public class S3StreamMetadataDelta {
     public void replay(S3StreamRecord record) {
         this.streamId = record.streamId();
         this.newEpoch = record.epoch();
-        this.newStartOffset = Math.max(this.newStartOffset, record.startOffset());
+        this.newStartOffset = record.startOffset();
         this.currentState = StreamState.fromByte(record.streamState());
         if (!record.tags().isEmpty()) {
             this.tags = record.tags();
